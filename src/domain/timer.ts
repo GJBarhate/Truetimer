@@ -9,6 +9,7 @@ export const createSession = (
   categoryId,
   startedAt,
   segments: [],
+  activeStartedAt: startedAt,
   status: "running",
 });
 
@@ -19,11 +20,17 @@ export const pauseSession = (session: Session, endedAt: string): Session => {
     ...session,
     status: "paused",
     segments: [...session.segments, { start, end: endedAt }],
+    activeStartedAt: undefined,
   };
 };
 
-export const resumeSession = (session: Session): Session =>
-  session.status === "paused" ? { ...session, status: "running" } : session;
+export const resumeSession = (
+  session: Session,
+  resumedAt = new Date().toISOString(),
+): Session =>
+  session.status === "paused"
+    ? { ...session, status: "running", activeStartedAt: resumedAt }
+    : session;
 
 export const stopSession = (session: Session, endedAt: string): Session => {
   if (session.status === "completed") return session;
@@ -32,10 +39,19 @@ export const stopSession = (session: Session, endedAt: string): Session => {
       ? [
           ...session.segments,
           {
-            start: session.segments.at(-1)?.end || session.startedAt,
+            start:
+              session.activeStartedAt ||
+              session.segments.at(-1)?.end ||
+              session.startedAt,
             end: endedAt,
           },
         ]
       : session.segments;
-  return { ...session, status: "completed", endedAt, segments };
+  return {
+    ...session,
+    status: "completed",
+    endedAt,
+    segments,
+    activeStartedAt: undefined,
+  };
 };

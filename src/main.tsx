@@ -191,9 +191,10 @@ function App() {
   };
   const resume = () => {
     if (!running || running.status !== "paused") return;
+    const resumedAt = new Date().toISOString();
     setSessions((current) =>
       current.map((session) =>
-        session.id === running.id ? resumeSession(session) : session,
+        session.id === running.id ? resumeSession(session, resumedAt) : session,
       ),
     );
   };
@@ -532,7 +533,6 @@ function App() {
               (category) => category.id === running?.categoryId,
             ) || activeCategory
           }
-          focusedTodaySeconds={todayDashboard.activeCategory?.todaySeconds || 0}
           now={now}
           pause={pause}
           resume={resume}
@@ -677,9 +677,9 @@ function TodayPage({
   const active = dashboard.activeCategory;
   const todaySeconds = active?.todaySeconds || 0;
   const goalSeconds = active?.goalSeconds || 0;
-  // Today’s primary timer is the selected category’s accumulated total.
-  // Using only sessionSeconds(running) makes a stop/restart look like a reset.
-  const timerSeconds = todaySeconds;
+  // The primary timer is this session only. Paused time and prior sessions
+  // stay in the daily total below, but must not appear as current focus time.
+  const timerSeconds = running ? sessionSeconds(running, now) : todaySeconds;
   const progress = active?.progressPercent || 0;
   const goalReached = goalSeconds > 0 && todaySeconds >= goalSeconds;
   const status = running
@@ -1216,7 +1216,6 @@ function LegacyTodayPage({
 function FocusOverlay({
   running,
   category,
-  focusedTodaySeconds,
   now,
   pause,
   resume,
@@ -1225,7 +1224,6 @@ function FocusOverlay({
 }: {
   running?: Session;
   category: Category;
-  focusedTodaySeconds: number;
   now: number;
   pause: () => void;
   resume: () => void;
@@ -1233,7 +1231,7 @@ function FocusOverlay({
   close: () => void;
 }) {
   const exitRef = useRef<HTMLButtonElement>(null);
-  const elapsed = focusedTodaySeconds;
+  const elapsed = running ? sessionSeconds(running, now) : 0;
   const progress = Math.min(100, (elapsed / goalSecondsFor(category)) * 100);
   const actionRef = useRef({ running, pause, resume, close });
   actionRef.current = { running, pause, resume, close };

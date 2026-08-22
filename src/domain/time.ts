@@ -76,7 +76,10 @@ export const sessionIntervals = (session: Session, now = Date.now()) => {
   }
   if (session.status === "running") {
     const lastEnd = intervals.at(-1)?.[1];
-    const start = lastEnd ?? parseDate(session.startedAt)?.getTime();
+    const start =
+      parseDate(session.activeStartedAt)?.getTime() ??
+      lastEnd ??
+      parseDate(session.startedAt)?.getTime();
     if (start !== undefined && now > start) intervals.push([start, now]);
   }
   return intervals;

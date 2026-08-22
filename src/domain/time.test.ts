@@ -51,14 +51,14 @@ describe("timer lifecycle", () => {
     expect(paused.status).toBe("paused");
     expect(sessionSeconds(paused, new Date(at(22, 12)).getTime())).toBe(420);
 
-    const resumed = resumeSession(paused);
+    const resumed = resumeSession(paused, at(22, 9, 9));
     expect(sessionSeconds(resumed, new Date(at(22, 9, 10)).getTime())).toBe(
-      600,
+      480,
     );
 
     const stopped = stopSession(resumed, at(22, 9, 15));
     expect(stopped.status).toBe("completed");
-    expect(sessionSeconds(stopped)).toBe(900);
+    expect(sessionSeconds(stopped)).toBe(780);
   });
 
   it("does not keep counting a paused session", () => {

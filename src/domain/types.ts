@@ -20,6 +20,8 @@ export type Session = {
   startedAt: string;
   endedAt?: string;
   segments: SessionSegment[];
+  /** Start of the currently running segment; omitted by older stored sessions. */
+  activeStartedAt?: string;
   status: SessionStatus;
 };
 
