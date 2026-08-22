@@ -34,5 +34,15 @@ describe("timer lifecycle", () => {
 
     expect(sessionSeconds(resumed, new Date("2026-08-22T09:01:00.000Z").getTime())).toBe(10);
     expect(sessionSeconds(resumed, new Date("2026-08-22T09:01:10.000Z").getTime())).toBe(20);
+
+    const pausedAgain = pauseSession(
+      resumed,
+      "2026-08-22T09:01:10.000Z",
+    );
+    expect(pausedAgain.segments).toEqual([
+      { start: "2026-08-22T09:00:00.000Z", end: "2026-08-22T09:00:10.000Z" },
+      { start: "2026-08-22T09:01:00.000Z", end: "2026-08-22T09:01:10.000Z" },
+    ]);
+    expect(sessionSeconds(pausedAgain)).toBe(20);
   });
 });

@@ -15,7 +15,10 @@ export const createSession = (
 
 export const pauseSession = (session: Session, endedAt: string): Session => {
   if (session.status !== "running") return session;
-  const start = session.segments.at(-1)?.end || session.startedAt;
+  const start =
+    session.activeStartedAt ||
+    session.segments.at(-1)?.end ||
+    session.startedAt;
   return {
     ...session,
     status: "paused",
