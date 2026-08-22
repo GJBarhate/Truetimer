@@ -48,4 +48,19 @@ describe("Today dashboard", () => {
     expect(dashboard.activeCategory).toBeNull();
     expect(dashboard.categorySnapshots).toHaveLength(0);
   });
+
+  it("keeps the accumulated total after a stop and restart", () => {
+    const sessions: Session[] = [
+      completed("first", at(22, 9), at(22, 9, 1)),
+      completed("second", at(22, 9, 10), at(22, 9, 12)),
+    ];
+    const dashboard = buildTodayDashboard(
+      [category],
+      sessions,
+      category.id,
+      new Date(at(22, 9, 13)).getTime(),
+    );
+
+    expect(dashboard.activeCategory?.todaySeconds).toBe(180);
+  });
 });

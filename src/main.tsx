@@ -532,6 +532,7 @@ function App() {
               (category) => category.id === running?.categoryId,
             ) || activeCategory
           }
+          focusedTodaySeconds={todayDashboard.activeCategory?.todaySeconds || 0}
           now={now}
           pause={pause}
           resume={resume}
@@ -676,7 +677,9 @@ function TodayPage({
   const active = dashboard.activeCategory;
   const todaySeconds = active?.todaySeconds || 0;
   const goalSeconds = active?.goalSeconds || 0;
-  const timerSeconds = running ? sessionSeconds(running, now) : todaySeconds;
+  // Today’s primary timer is the selected category’s accumulated total.
+  // Using only sessionSeconds(running) makes a stop/restart look like a reset.
+  const timerSeconds = todaySeconds;
   const progress = active?.progressPercent || 0;
   const goalReached = goalSeconds > 0 && todaySeconds >= goalSeconds;
   const status = running
@@ -983,9 +986,7 @@ function LegacyTodayPage({
   const activeProgress = activeCategory
     ? Math.min(100, (activeTodaySeconds / goalSecondsFor(activeCategory)) * 100)
     : 0;
-  const timerSeconds = running
-    ? sessionSeconds(running, now)
-    : activeTodaySeconds;
+  const timerSeconds = activeTodaySeconds;
   const yesterday = summarizeDay(
     addDays(startOfDay(new Date(now)), -1),
     sessions,
@@ -1215,6 +1216,7 @@ function LegacyTodayPage({
 function FocusOverlay({
   running,
   category,
+  focusedTodaySeconds,
   now,
   pause,
   resume,
@@ -1223,6 +1225,7 @@ function FocusOverlay({
 }: {
   running?: Session;
   category: Category;
+  focusedTodaySeconds: number;
   now: number;
   pause: () => void;
   resume: () => void;
@@ -1230,7 +1233,7 @@ function FocusOverlay({
   close: () => void;
 }) {
   const exitRef = useRef<HTMLButtonElement>(null);
-  const elapsed = running ? sessionSeconds(running, now) : 0;
+  const elapsed = focusedTodaySeconds;
   const progress = Math.min(100, (elapsed / goalSecondsFor(category)) * 100);
   const actionRef = useRef({ running, pause, resume, close });
   actionRef.current = { running, pause, resume, close };
