@@ -4,14 +4,39 @@ export const createSession = (
   id: string,
   categoryId: string,
   startedAt: string,
+  planItemId?: string,
+  label?: string,
 ): Session => ({
   id,
+  label,
   categoryId,
+  planItemId,
   startedAt,
   segments: [],
   activeStartedAt: startedAt,
   status: "running",
 });
+
+/** Select the session the UI should keep visible across navigation. */
+export const selectActiveSession = (
+  sessions: Session[],
+  explicitId?: string | null,
+) => {
+  const active = sessions.filter(
+    (session) => session.status === "running" || session.status === "paused",
+  );
+  const explicit = active.find((session) => session.id === explicitId);
+  if (explicit) return explicit;
+  return [...active].sort((left, right) => {
+    const statusOrder = (session: Session) =>
+      session.status === "running" ? 0 : 1;
+    return (
+      statusOrder(left) - statusOrder(right) ||
+      right.startedAt.localeCompare(left.startedAt) ||
+      right.id.localeCompare(left.id)
+    );
+  })[0];
+};
 
 export const pauseSession = (session: Session, endedAt: string): Session => {
   if (session.status !== "running") return session;

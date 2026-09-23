@@ -16,7 +16,11 @@ export type SessionSegment = { start: string; end: string };
 
 export type Session = {
   id: string;
+  /** Display name captured when the session starts; optional for legacy data. */
+  label?: string;
   categoryId: string;
+  /** Optional weekly-plan focus block that started this session. */
+  planItemId?: string;
   startedAt: string;
   endedAt?: string;
   segments: SessionSegment[];
@@ -32,6 +36,42 @@ export type Preferences = {
   showFestivals: boolean;
   marathiLabels: boolean;
   reducedMotion?: boolean;
+};
+
+export const WEEKDAYS = [
+  "mon",
+  "tue",
+  "wed",
+  "thu",
+  "fri",
+  "sat",
+  "sun",
+] as const;
+
+export type Weekday = (typeof WEEKDAYS)[number];
+export type PlanItemKind = "focus" | "task";
+
+/** A repeating, day-specific item in the user's Monday–Sunday routine. */
+export type WeeklyPlanItem = {
+  id: string;
+  weekday: Weekday;
+  order: number;
+  kind: PlanItemKind;
+  title: string;
+  /** Required for focus blocks; intentionally absent for standalone tasks. */
+  categoryId?: string;
+  /** Local, floating time in HH:mm format. */
+  startTime?: string;
+  plannedSeconds?: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** Completion belongs to a real local day, never to the weekly template. */
+export type PlanCompletion = {
+  planItemId: string;
+  dayKey: string;
+  completedAt: string;
 };
 
 export type DaySummary = {

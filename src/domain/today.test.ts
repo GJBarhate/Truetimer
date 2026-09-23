@@ -63,4 +63,5 @@ describe("Today dashboard", () => {
 
     expect(dashboard.activeCategory?.todaySeconds).toBe(180);
   });
+
 });

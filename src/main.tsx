@@ -44,13 +44,25 @@ import {
   streak,
   summarizeDay,
 } from "./domain/time";
+import { formatClockTime } from "./domain/clock";
 import { calendarEventsFor } from "./domain/calendar";
+import {
+  isCompleteOn,
+  movePlanItem,
+  normalizePlanOrder,
+  planItemsForDay,
+  plannedSecondsFor,
+  weekdayFor,
+  weekdayLabel,
+} from "./domain/plan";
 import { buildTodayDashboard } from "./domain/today";
 import {
   loadCategories,
   loadPreferences,
+  loadPlanCompletions,
   loadSessions,
   loadTheme,
+  loadWeeklyPlan,
   migrateStorage,
   saveJson,
   STORAGE_KEYS,
@@ -59,17 +71,22 @@ import {
   createSession,
   pauseSession,
   resumeSession,
+  selectActiveSession,
   stopSession,
 } from "./domain/timer";
+import { WEEKDAYS } from "./domain/types";
 import type {
   Category,
   CalendarEvent,
   DaySummary,
+  PlanCompletion,
   Preferences,
   Session,
   TodayCategorySnapshot,
   TodayDashboard,
   ThemeMode,
+  Weekday,
+  WeeklyPlanItem,
 } from "./domain/types";
 import "./styles.css";
 
@@ -80,7 +97,80 @@ const categoryColors = ["amber", "blue", "violet", "green", "rose", "cyan"];
 const iconChoices = ["✦", "◒", "↗", "⚡", "●", "▲", "✸", "❖", "◆"];
 const mrDigits = (value: number) =>
   String(value).replace(/[0-9]/g, (digit) => "०१२३४५६७८९"[Number(digit)]);
-type Page = "today" | "calendar" | "insights" | "categories" | "settings";
+type Page = "today" | "plan" | "calendar" | "insights" | "categories" | "settings";
+type PlanEditor = {
+  weekday: Weekday;
+  item?: WeeklyPlanItem;
+  copyFrom?: WeeklyPlanItem;
+};
+type PlanItemDraft = Pick<
+  WeeklyPlanItem,
+  "weekday" | "kind" | "title" | "categoryId" | "startTime" | "plannedSeconds"
+> & { placement: string };
+
+const placePlanItem = (
+  items: WeeklyPlanItem[],
+  item: WeeklyPlanItem,
+  placement: string,
+) => {
+  const previous = items.find((candidate) => candidate.id === item.id);
+  const withoutItem = items.filter((candidate) => candidate.id !== item.id);
+  const sameDay = planItemsForDay(withoutItem, item.weekday);
+  const rest = withoutItem.filter((candidate) => candidate.weekday !== item.weekday);
+  const keepIndex =
+    previous?.weekday === item.weekday ? Math.min(previous.order, sameDay.length) : sameDay.length;
+  const afterIndex = sameDay.findIndex((candidate) => candidate.id === placement);
+  const index =
+    placement === "__start"
+      ? 0
+      : placement === "__keep"
+        ? keepIndex
+        : placement === "__end"
+          ? sameDay.length
+          : afterIndex >= 0
+            ? afterIndex + 1
+            : sameDay.length;
+  const ordered = sameDay.slice();
+  ordered.splice(index, 0, { ...item, order: index });
+  return normalizePlanOrder([
+    ...rest,
+    ...ordered.map((candidate, order) => ({ ...candidate, order })),
+  ]);
+};
+
+const createStarterPlan = (categories: Category[]): WeeklyPlanItem[] => {
+  const timestamp = new Date().toISOString();
+  const active = categories.filter((category) => !category.archived);
+  const focus = (weekday: Weekday, order: number, title: string, category: Category | undefined, seconds: number, startTime?: string): WeeklyPlanItem => ({
+    id: uid(),
+    weekday,
+    order,
+    kind: category ? "focus" : "task",
+    title,
+    categoryId: category?.id,
+    plannedSeconds: seconds,
+    startTime,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  });
+  const task = (weekday: Weekday, order: number, title: string): WeeklyPlanItem => ({
+    id: uid(),
+    weekday,
+    order,
+    kind: "task",
+    title,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  });
+  return normalizePlanOrder([
+    focus("mon", 0, "Deep focus", active[0], 90 * 60, "09:00"),
+    task("mon", 1, "Plan the week"),
+    focus("tue", 0, "Learning sprint", active[1] || active[0], 60 * 60, "10:00"),
+    focus("wed", 0, "Deep focus", active[0], 90 * 60, "09:00"),
+    task("thu", 0, "Review priorities"),
+    focus("fri", 0, "Finish the week well", active[2] || active[0], 60 * 60),
+  ]);
+};
 type Toast = {
   id: string;
   message: string;
@@ -90,12 +180,17 @@ type Toast = {
 function App() {
   const [categories, setCategories] = useState<Category[]>(loadCategories);
   const [sessions, setSessions] = useState<Session[]>(loadSessions);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [weeklyPlan, setWeeklyPlan] = useState<WeeklyPlanItem[]>(loadWeeklyPlan);
+  const [planCompletions, setPlanCompletions] =
+    useState<PlanCompletion[]>(loadPlanCompletions);
   const [preferences, setPreferences] = useState<Preferences>(() => ({
     ...loadPreferences(),
     theme: loadTheme(),
   }));
   const [page, setPage] = useState<Page>("today");
-  const [activeCategoryId, setActiveCategoryId] = useState("deep");
+  const [selectedPlanItemId, setSelectedPlanItemId] = useState("");
+  const [activeCategoryId, setActiveCategoryId] = useState("");
   const [focusOpen, setFocusOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [calendarMonth, setCalendarMonth] = useState(() =>
@@ -105,6 +200,9 @@ function App() {
   const [manualOpen, setManualOpen] = useState(false);
   const [editingCategory, setEditingCategory] = useState<Category | null>(null);
   const [editingSession, setEditingSession] = useState<Session | null>(null);
+  const [planEditor, setPlanEditor] = useState<PlanEditor | null>(null);
+  const [planDay, setPlanDay] = useState<Weekday>(() => weekdayFor());
+  const [starterPlan, setStarterPlan] = useState<WeeklyPlanItem[] | null>(null);
   const [now, setNow] = useState(Date.now());
   const [toasts, setToasts] = useState<Toast[]>([]);
   const focusTrigger = useRef<HTMLButtonElement | null>(null);
@@ -116,6 +214,12 @@ function App() {
   useEffect(() => {
     saveJson(STORAGE_KEYS.categories, categories);
   }, [categories]);
+  useEffect(() => {
+    saveJson(STORAGE_KEYS.weeklyPlan, weeklyPlan);
+  }, [weeklyPlan]);
+  useEffect(() => {
+    saveJson(STORAGE_KEYS.planCompletions, planCompletions);
+  }, [planCompletions]);
   useEffect(() => {
     saveJson(STORAGE_KEYS.preferences, preferences);
   }, [preferences]);
@@ -141,21 +245,45 @@ function App() {
     return () => media.removeEventListener?.("change", apply);
   }, [preferences.theme]);
 
-  const running = sessions.find(
-    (session) => session.status === "running" || session.status === "paused",
+  // Keep one stable active session when moving between pages. Older paused
+  // records can exist in storage, so prefer the newest live record and then
+  // the newest paused record instead of whichever one happens to be first.
+  const running = useMemo(
+    () => selectActiveSession(sessions, activeSessionId),
+    [activeSessionId, sessions],
   );
-  const activeCategory =
-    categories.find(
-      (category) =>
-        category.id === (running?.categoryId || activeCategoryId) &&
-        !category.archived,
-    ) || categories.find((category) => !category.archived);
-  const selectedCategoryId = activeCategory?.id || "";
+  const todayDate = useMemo(() => new Date(now), [now]);
+  const todayWeekday = weekdayFor(todayDate);
+  const todayPlan = useMemo(
+    () => planItemsForDay(weeklyPlan, todayWeekday),
+    [todayWeekday, weeklyPlan],
+  );
   useEffect(() => {
-    if (!running && selectedCategoryId && activeCategoryId !== selectedCategoryId) {
-      setActiveCategoryId(selectedCategoryId);
-    }
-  }, [activeCategoryId, running, selectedCategoryId]);
+    const runningPlanId = running?.planItemId ||
+      weeklyPlan.find((item) => item.id === running?.categoryId)?.id;
+    const nextId = runningPlanId && todayPlan.some((item) => item.id === runningPlanId)
+      ? runningPlanId
+      : todayPlan.some((item) => item.id === selectedPlanItemId)
+        ? selectedPlanItemId
+        : todayPlan[0]?.id || "";
+    if (nextId !== selectedPlanItemId) setSelectedPlanItemId(nextId);
+  }, [running?.categoryId, running?.planItemId, selectedPlanItemId, todayPlan, weeklyPlan]);
+  const scheduledFocusCategoryId = useMemo(() => {
+    const scheduled = todayPlan.find(
+      (item) =>
+        item.kind === "focus" &&
+        item.categoryId &&
+        categories.some(
+          (category) => category.id === item.categoryId && !category.archived,
+        ),
+    );
+    return scheduled?.categoryId || "";
+  }, [categories, todayPlan]);
+  const todayCategoryId = running?.categoryId || scheduledFocusCategoryId || activeCategoryId;
+  const activeCategory = categories.find(
+    (category) => category.id === todayCategoryId && !category.archived,
+  );
+  const selectedCategoryId = activeCategory?.id || "";
   const today = useMemo(
     () => summarizeDay(new Date(now), sessions, categories, now),
     [now, sessions, categories],
@@ -175,13 +303,48 @@ function App() {
 
   const start = () => {
     if (running || !activeCategory) return;
+    const sessionId = uid();
     setSessions((current) => [
       ...current,
-      createSession(uid(), activeCategory.id, new Date().toISOString()),
+      createSession(
+        sessionId,
+        activeCategory.id,
+        new Date().toISOString(),
+        undefined,
+        activeCategory.name,
+      ),
     ]);
+    setActiveSessionId(sessionId);
+  };
+  const startPlanItem = (item: WeeklyPlanItem) => {
+    if (running) {
+      notify("Finish or pause your current session before starting another block.");
+      return;
+    }
+    const category = categories.find(
+      (candidate) => candidate.id === item.categoryId && !candidate.archived,
+    );
+    if (item.kind !== "focus") {
+      notify("Only focus items can be started.");
+      return;
+    }
+    if (category) setActiveCategoryId(category.id);
+    const sessionId = uid();
+    setSessions((current) => [
+      ...current,
+      createSession(
+        sessionId,
+        category?.id || item.id,
+        new Date().toISOString(),
+        item.id,
+        item.title,
+      ),
+    ]);
+    setActiveSessionId(sessionId);
   };
   const pause = () => {
     if (!running || running.status !== "running") return;
+    setActiveSessionId(running.id);
     const end = new Date().toISOString();
     setSessions((current) =>
       current.map((session) =>
@@ -191,6 +354,7 @@ function App() {
   };
   const resume = () => {
     if (!running || running.status !== "paused") return;
+    setActiveSessionId(running.id);
     const resumedAt = new Date().toISOString();
     setSessions((current) =>
       current.map((session) =>
@@ -200,6 +364,7 @@ function App() {
   };
   const stop = () => {
     if (!running) return;
+    setActiveSessionId(null);
     const end = new Date().toISOString();
     setSessions((current) =>
       current.map((session) =>
@@ -207,6 +372,96 @@ function App() {
       ),
     );
     notify("Session saved. Your daily total is still available.");
+  };
+  const togglePlanCompletion = (item: WeeklyPlanItem) => {
+    const currentDayKey = dayKey(todayDate);
+    const existing = planCompletions.find(
+      (completion) =>
+        completion.planItemId === item.id && completion.dayKey === currentDayKey,
+    );
+    if (existing) {
+      setPlanCompletions((current) =>
+        current.filter((completion) => completion !== existing),
+      );
+      notify(`${item.title} reopened for today.`);
+      return;
+    }
+    const completion: PlanCompletion = {
+      planItemId: item.id,
+      dayKey: currentDayKey,
+      completedAt: new Date().toISOString(),
+    };
+    setPlanCompletions((current) => [...current, completion]);
+    notify(`${item.title} completed for today.`, {
+      label: "Undo",
+      run: () =>
+        setPlanCompletions((current) =>
+          current.filter(
+            (candidate) =>
+              !(
+                candidate.planItemId === completion.planItemId &&
+                candidate.dayKey === completion.dayKey
+              ),
+          ),
+        ),
+    });
+  };
+  const updateDisplayedPlan = (
+    update: (items: WeeklyPlanItem[]) => WeeklyPlanItem[],
+  ) => {
+    if (starterPlan) {
+      setStarterPlan((current) => (current ? update(current) : current));
+      return;
+    }
+    setWeeklyPlan((current) => update(current));
+  };
+  const savePlanItem = (draft: PlanItemDraft) => {
+    const timestamp = new Date().toISOString();
+    const { placement, ...values } = draft;
+    const source = planEditor?.item;
+    const copied = planEditor?.copyFrom;
+    const nextItem: WeeklyPlanItem = source
+      ? {
+          ...source,
+          ...values,
+          categoryId: values.kind === "focus" ? values.categoryId : undefined,
+          updatedAt: timestamp,
+        }
+      : {
+          id: uid(),
+          ...values,
+          categoryId: values.kind === "focus" ? values.categoryId : undefined,
+          order: 0,
+          createdAt: copied?.createdAt || timestamp,
+          updatedAt: timestamp,
+        };
+    updateDisplayedPlan((current) => placePlanItem(current, nextItem, placement));
+    setPlanDay(draft.weekday);
+    setPlanEditor(null);
+    notify(source ? "Plan item updated." : "Added to your weekly plan.");
+  };
+  const deletePlanItem = (item: WeeklyPlanItem) => {
+    const snapshot = starterPlan || weeklyPlan;
+    updateDisplayedPlan((current) =>
+      current.filter((candidate) => candidate.id !== item.id),
+    );
+    if (!starterPlan)
+      setPlanCompletions((current) =>
+        current.filter((completion) => completion.planItemId !== item.id),
+      );
+    notify(`${item.title} removed from the weekly plan.`, {
+      label: "Undo",
+      run: () => {
+        if (starterPlan) setStarterPlan(snapshot);
+        else setWeeklyPlan(snapshot);
+        notify("Plan item restored.");
+      },
+    });
+  };
+  const openStarterPlan = () => {
+    setPlanDay(todayWeekday);
+    setStarterPlan(createStarterPlan(categories));
+    setPage("plan");
   };
 
   useEffect(() => {
@@ -236,6 +491,7 @@ function App() {
   }, [focusOpen, page, running, activeCategory]);
   const deleteSession = (id: string) => {
     const snapshot = sessions;
+    if (activeSessionId === id) setActiveSessionId(null);
     setSessions((current) => current.filter((session) => session.id !== id));
     notify("Session deleted.", {
       label: "Undo",
@@ -389,14 +645,19 @@ function App() {
           ))}
         </nav>
         <div className="sidebar-session">
-          <span className="eyebrow">{running ? "LIVE SESSION" : "TODAY"}</span>
+          <span className="eyebrow">{running ? "ACTIVE SESSION" : "TODAY"}</span>
           {running ? (
             <>
               <div className="sidebar-live">
                 <span className="live-dot" />
-                {categories.find(
-                  (category) => category.id === running.categoryId,
-                )?.name || "Session"}
+                {(running.planItemId
+                  ? weeklyPlan.find((item) => item.id === running.planItemId)?.title
+                  : weeklyPlan.find((item) => item.id === running.categoryId)?.title) ||
+                  categories.find(
+                    (category) => category.id === running.categoryId,
+                  )?.name ||
+                  running.label ||
+                  "Active session"}
               </div>
               <strong>{formatDuration(sessionSeconds(running, now))}</strong>
               <button
@@ -419,34 +680,35 @@ function App() {
             <span className="muted">No active session</span>
           )}
         </div>
-        <div className="sidebar-bottom">
-          <button
-            className="sidebar-action"
-            onClick={() => setPaletteOpen(true)}
-          >
-            <Command size={16} />
-            <span>Quick actions</span>
-            <kbd>⌘K</kbd>
-          </button>
+        <div className="sidebar-bottom sidebar-clock" aria-label="Current local time">
+          <span className="eyebrow">LOCAL TIME</span>
+          <span className="sidebar-clock-date">
+            {todayDate.toLocaleDateString(undefined, { weekday: "short" }).toUpperCase()} {String(todayDate.getDate()).padStart(2, "0")}-{String(todayDate.getMonth() + 1).padStart(2, "0")}-{todayDate.getFullYear()}
+          </span>
+          <strong>{formatClockTime(todayDate).toLowerCase()}</strong>
         </div>
       </aside>
       <main className={`main-content page-${page}`}>
         <header className="page-header">
-          <div>
-            {page !== "today" && (
-              <span className="eyebrow">TRUETIME / {page.toUpperCase()}</span>
-            )}
-            <h1>{pageTitle}</h1>
-            {page === "today" && (
-              <p className="header-date">
-                {new Date(now).toLocaleDateString(undefined, {
-                  weekday: "long",
-                  month: "long",
-                  day: "numeric",
-                })}
-              </p>
-            )}
-          </div>
+          {page === "today" ? (
+            <div className="today-heading-copy">
+              <span className="eyebrow">YOUR DAILY FOCUS</span>
+              <h1>Today</h1>
+              <div className="today-heading-meta">
+                <span className="header-date">
+                  {todayDate.toLocaleDateString(undefined, {
+                    weekday: "long",
+                    month: "long",
+                    day: "numeric",
+                  })}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div>
+              <h1>{pageTitle}</h1>
+            </div>
+          )}
           <div className="header-actions">
             <button
               className="icon-button"
@@ -473,15 +735,26 @@ function App() {
           <TodayPage
             categories={categories}
             activeCategory={activeCategory}
-              activeCategoryId={selectedCategoryId}
+            activeCategoryId={selectedCategoryId}
             setActiveCategoryId={setActiveCategoryId}
             running={running}
             dashboard={todayDashboard}
+            plan={todayPlan}
+            weeklyPlan={weeklyPlan}
+            completions={planCompletions}
+            sessions={sessions}
+            selectedPlanItemId={selectedPlanItemId}
+            setSelectedPlanItemId={setSelectedPlanItemId}
+            todayDate={todayDate}
             now={now}
             start={start}
             pause={pause}
             resume={resume}
             stop={stop}
+            startPlanItem={startPlanItem}
+            togglePlanCompletion={togglePlanCompletion}
+            openPlan={() => setPage("plan")}
+            openStarterPlan={openStarterPlan}
             registerFocus={(button) => {
               focusTrigger.current = button;
             }}
@@ -494,6 +767,7 @@ function App() {
             setMonth={(date) => setCalendarMonth(startOfDay(date))}
             sessions={sessions}
             categories={categories}
+            weeklyPlan={weeklyPlan}
             now={now}
             selectedDay={selectedDay}
             setSelectedDay={setSelectedDay}
@@ -504,7 +778,12 @@ function App() {
           />
         )}
         {page === "insights" && (
-          <InsightsPage sessions={sessions} categories={categories} now={now} />
+          <InsightsPage
+            sessions={sessions}
+            categories={categories}
+            weeklyPlan={weeklyPlan}
+            now={now}
+          />
         )}
         {page === "categories" && (
           <CategoriesPage
@@ -515,6 +794,29 @@ function App() {
             openManual={() => setManualOpen(true)}
             editCategory={setEditingCategory}
             deleteCategory={deleteOrArchiveCategory}
+            scheduleItems={starterPlan || weeklyPlan}
+            scheduleDay={planDay}
+            setScheduleDay={setPlanDay}
+            scheduleDraft={Boolean(starterPlan)}
+            saveSchedule={() => {
+              if (!starterPlan) return;
+              setWeeklyPlan(starterPlan);
+              setStarterPlan(null);
+              notify("Your weekly schedule is saved.");
+            }}
+            discardSchedule={() => {
+              setStarterPlan(null);
+              notify("Schedule suggestions discarded. Nothing was saved.");
+            }}
+            addScheduleItem={() => setPlanEditor({ weekday: planDay })}
+            editScheduleItem={(item) => setPlanEditor({ weekday: item.weekday, item })}
+            duplicateScheduleItem={(item) =>
+              setPlanEditor({ weekday: item.weekday, copyFrom: item })
+            }
+            deleteScheduleItem={deletePlanItem}
+            moveScheduleItem={(id, direction) =>
+              updateDisplayedPlan((current) => movePlanItem(current, id, direction))
+            }
           />
         )}
         {page === "settings" && (
@@ -586,6 +888,15 @@ function App() {
           save={updateSession}
         />
       )}
+      {planEditor && (
+        <PlanItemModal
+          editor={planEditor}
+          categories={categories.filter((category) => !category.archived)}
+          items={starterPlan || weeklyPlan}
+          close={() => setPlanEditor(null)}
+          save={savePlanItem}
+        />
+      )}
       <ToastStack
         toasts={toasts}
         dismiss={(id) =>
@@ -652,11 +963,22 @@ function TodayPage({
   setActiveCategoryId,
   running,
   dashboard,
+  plan,
+  weeklyPlan,
+  completions,
+  sessions,
+  selectedPlanItemId,
+  setSelectedPlanItemId,
+  todayDate,
   now,
   start,
   pause,
   resume,
   stop,
+  startPlanItem,
+  togglePlanCompletion,
+  openPlan,
+  openStarterPlan,
   registerFocus,
   openFocus,
 }: {
@@ -666,34 +988,107 @@ function TodayPage({
   setActiveCategoryId: (id: string) => void;
   running?: Session;
   dashboard: TodayDashboard;
+  plan: WeeklyPlanItem[];
+  weeklyPlan: WeeklyPlanItem[];
+  completions: PlanCompletion[];
+  sessions: Session[];
+  selectedPlanItemId: string;
+  setSelectedPlanItemId: (id: string) => void;
+  todayDate: Date;
   now: number;
   start: () => void;
   pause: () => void;
   resume: () => void;
   stop: () => void;
+  startPlanItem: (item: WeeklyPlanItem) => void;
+  togglePlanCompletion: (item: WeeklyPlanItem) => void;
+  openPlan: () => void;
+  openStarterPlan: () => void;
   registerFocus: (button: HTMLButtonElement) => void;
   openFocus: () => void;
 }) {
   const active = dashboard.activeCategory;
-  const todaySeconds = active?.todaySeconds || 0;
-  const goalSeconds = active?.goalSeconds || 0;
+  const hasPlanToday = plan.length > 0;
+  const selectedPlanItem = plan.find((item) => item.id === selectedPlanItemId);
+  const selectedPlanIndex = selectedPlanItem
+    ? plan.findIndex((item) => item.id === selectedPlanItem.id)
+    : -1;
+  const selectedItemTodaySeconds = selectedPlanItem
+    ? sessions
+        .filter((session) => session.planItemId === selectedPlanItem.id)
+        .reduce(
+          (total, session) =>
+            total + sessionSecondsForDay(session, dayKey(todayDate), now),
+          0,
+        )
+    : 0;
+  const planHistory = useMemo(
+    () =>
+      [0, 1, 2].map((offset) => {
+        const date = addDays(todayDate, -offset);
+        const dayItems = planItemsForDay(weeklyPlan, weekdayFor(date));
+        const item = selectedPlanIndex >= 0 ? dayItems[selectedPlanIndex] : undefined;
+        const seconds = item
+          ? sessions
+              .filter((session) => session.planItemId === item.id)
+              .reduce((total, session) => total + sessionSecondsForDay(session, dayKey(date), now), 0)
+          : 0;
+        return { item, seconds };
+      }),
+    [now, plan, selectedPlanIndex, sessions, todayDate, weeklyPlan],
+  );
+  const todaySeconds = hasPlanToday
+    ? selectedItemTodaySeconds
+    : active?.todaySeconds || 0;
+  const goalSeconds = hasPlanToday ? selectedPlanItem?.plannedSeconds || 0 : 0;
   // The primary timer is this session only. Paused time and prior sessions
   // stay in the daily total below, but must not appear as current focus time.
   const timerSeconds = running ? sessionSeconds(running, now) : todaySeconds;
-  const progress = active?.progressPercent || 0;
+  const progress = goalSeconds > 0 ? Math.min(100, (todaySeconds / goalSeconds) * 100) : 0;
   const goalReached = goalSeconds > 0 && todaySeconds >= goalSeconds;
   const status = running
     ? running.status === "running"
       ? "Recording now"
       : "Paused"
-    : goalReached
-      ? "Goal reached"
+    : !hasPlanToday
+      ? "No plan today"
+      : goalReached
+        ? "Goal reached"
       : todaySeconds
         ? "Ready to continue"
         : "Ready to focus";
   const categoryById = new Map(
     categories.map((category) => [category.id, category]),
   );
+  const planProgress = plan.map((item) => {
+    const trackedSeconds = sessions
+      .filter((session) => session.planItemId === item.id)
+      .reduce(
+        (total, session) =>
+          total + sessionSecondsForDay(session, dayKey(todayDate), now),
+        0,
+      );
+    const targetSeconds = item.plannedSeconds || 0;
+    return {
+      item,
+      trackedSeconds,
+      targetSeconds,
+      percent: targetSeconds
+        ? Math.min(100, (trackedSeconds / targetSeconds) * 100)
+        : 0,
+    };
+  });
+  const plannedTodaySeconds = planProgress.reduce(
+    (total, entry) => total + entry.targetSeconds,
+    0,
+  );
+  const trackedTodaySeconds = planProgress.reduce(
+    (total, entry) => total + entry.trackedSeconds,
+    0,
+  );
+  const totalPlanProgress = plannedTodaySeconds
+    ? Math.min(100, (trackedTodaySeconds / plannedTodaySeconds) * 100)
+    : 0;
 
   return (
     <div className="page-stack today-page">
@@ -726,41 +1121,50 @@ function TodayPage({
             >
               <div className="timer-value">{formatDuration(timerSeconds)}</div>
               <span className="timer-goal-state">
-                {goalReached
-                  ? "Goal reached"
-                  : `${Math.round(progress)}% of goal`}
+                {!hasPlanToday
+                  ? "No scheduled target"
+                  : goalReached
+                    ? "Goal reached"
+                    : `${Math.round(progress)}% of goal`}
               </span>
             </div>
             <label className="category-select">
-              <span>{activeCategory?.icon || "✦"}</span>
-              <select
-                value={activeCategory?.id || ""}
-                disabled={Boolean(running)}
-                onChange={(event) => setActiveCategoryId(event.target.value)}
-                aria-label="Focus category"
-              >
-                {categories
-                  .filter((category) => !category.archived)
-                  .map((category) => (
-                    <option value={category.id} key={category.id}>
-                      {category.name}
-                    </option>
-                  ))}
-              </select>
-              <ChevronRight size={14} />
+              {hasPlanToday ? (
+                <>
+                  <span>{activeCategory?.icon || "—"}</span>
+                  <select
+                    value={selectedPlanItem?.id || ""}
+                    disabled={Boolean(running)}
+                    onChange={(event) => setSelectedPlanItemId(event.target.value)}
+                    aria-label="Today’s scheduled item"
+                  >
+                    {plan.map((item) => (
+                      <option value={item.id} key={item.id}>
+                        {item.title}
+                        {item.plannedSeconds ? ` · ${formatGoal(item.plannedSeconds)}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronRight size={14} />
+                </>
+              ) : (
+                <span className="category-select-empty">No schedule</span>
+              )}
             </label>
           </div>
 
           <div className="hero-bottom">
             <div className="focus-summary">
               <span className="eyebrow">
-                {activeCategory?.name || "Focus"} TODAY
+                {selectedPlanItem?.title || activeCategory?.name || "NO PLAN"} TODAY
               </span>
               <strong>{formatDuration(todaySeconds, true)}</strong>
               <span className="focus-goal-copy">
-                {goalReached
-                  ? `${formatGoal(goalSeconds)} goal · Goal reached`
-                  : `${formatGoal(goalSeconds)} goal · ${formatGoal(active?.remainingSeconds || 0)} remaining`}
+                {!hasPlanToday
+                  ? "Nothing scheduled for today"
+                  : goalReached
+                    ? `${formatGoal(goalSeconds)} planned · Goal reached`
+                    : `${formatGoal(goalSeconds)} planned · ${formatGoal(Math.max(0, goalSeconds - todaySeconds))} remaining`}
               </span>
               <ProgressBar value={progress} />
             </div>
@@ -768,13 +1172,19 @@ function TodayPage({
               {!running ? (
                 <button
                   className="primary-button"
-                  onClick={start}
-                  disabled={!activeCategory}
+                  onClick={() =>
+                    selectedPlanItem?.kind === "focus"
+                      ? startPlanItem(selectedPlanItem)
+                      : start()
+                  }
+                  disabled={!hasPlanToday || selectedPlanItem?.kind !== "focus"}
                 >
                   <Play size={16} fill="currentColor" />
-                  {todaySeconds
-                    ? `Continue ${activeCategory?.name || "focus"}`
-                    : `Start ${activeCategory?.name || "focus"}`}
+                  {!hasPlanToday
+                    ? "Nothing scheduled"
+                    : todaySeconds
+                    ? `Continue ${selectedPlanItem?.title || activeCategory?.name || "focus"}`
+                    : `Start ${selectedPlanItem?.title || activeCategory?.name || "focus"}`}
                 </button>
               ) : running.status === "running" ? (
                 <button className="secondary-button" onClick={pause}>
@@ -798,6 +1208,8 @@ function TodayPage({
           <TodayHistory
             snapshot={active}
             categoryName={activeCategory?.name || "Focus"}
+            planItemName={selectedPlanItem?.title}
+            planHistory={planHistory}
           />
           <article className="card streak-card today-next-card">
             <span className="eyebrow">NEXT BEST ACTION</span>
@@ -806,28 +1218,78 @@ function TodayPage({
                 ? running.status === "paused"
                   ? "Resume when ready"
                   : "Keep focusing"
-                : `Start ${activeCategory?.name || "a category"}`}
+                : `Start ${selectedPlanItem?.title || activeCategory?.name || "a focus item"}`}
             </strong>
             <span className="metric-detail">
-              {active?.remainingSeconds
-                ? `${formatGoal(active.remainingSeconds)} left to reach today’s goal.`
-                : "Choose a category and begin your next focused block."}
+              {selectedPlanItem
+                ? `${formatGoal(Math.max(0, goalSeconds - todaySeconds))} left to reach this item’s target.`
+                : active?.remainingSeconds
+                  ? `${formatGoal(active.remainingSeconds)} left to reach today’s goal.`
+                : "Choose a focus item and begin your next block."}
             </span>
+            {hasPlanToday && (
+              <div className="next-progress-summary">
+                <div className="next-progress-heading">
+                  <span>Today’s progress</span>
+                  <b>
+                    {formatDuration(trackedTodaySeconds, true)}
+                    {plannedTodaySeconds
+                      ? ` / ${formatGoal(plannedTodaySeconds)}`
+                      : ""}
+                  </b>
+                </div>
+                <ProgressBar value={totalPlanProgress} tone="amber" />
+                <div className="next-progress-items">
+                  {planProgress.map(({ item, trackedSeconds, targetSeconds, percent }) => (
+                    <div className="next-progress-item" key={item.id}>
+                      <span className="next-progress-item-name">{item.title}</span>
+                      <span className="next-progress-item-time">
+                        {formatDuration(trackedSeconds, true)}
+                        {targetSeconds ? ` / ${formatGoal(targetSeconds)}` : ""}
+                      </span>
+                      <ProgressBar value={percent} tone="amber" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </article>
         </aside>
       </section>
 
-      <section className="card category-overview">
+      <section className={`card category-overview ${hasPlanToday ? "has-plan-overview" : ""}`}>
         <div className="section-heading">
           <div>
-            <span className="eyebrow">TODAY OVERVIEW</span>
-            <h2>Every category, one clear view</h2>
+            <span className="eyebrow">{hasPlanToday ? "TODAY’S PLAN" : "TODAY OVERVIEW"}</span>
+            <h2>{hasPlanToday ? "Your scheduled items" : "Every category, one clear view"}</h2>
           </div>
           <span className="muted">
-            {dashboard.categorySnapshots.length} categories
+            {hasPlanToday ? `${plan.length} items` : `${dashboard.categorySnapshots.length} categories`}
           </span>
         </div>
-        <div className="category-progress-grid">
+        {hasPlanToday ? (
+          <div className="today-plan-overview-list">
+            {plan.map((item, index) => {
+              const actualSeconds = sessions
+                .filter((session) => session.planItemId === item.id)
+                .reduce((total, session) => total + sessionSecondsForDay(session, dayKey(todayDate), now), 0);
+              const complete = isCompleteOn(item, completions, todayDate);
+              return (
+                <div className={`today-plan-overview-row ${complete ? "is-complete" : ""}`} key={item.id}>
+                  <span className="today-plan-overview-index">{String(index + 1).padStart(2, "0")}</span>
+                  <span className="today-plan-overview-name">
+                    <b>{item.title}</b>
+                    <small>{item.kind === "focus" ? "Focus" : "Task"}</small>
+                  </span>
+                  <span className="today-plan-overview-time">
+                    <b>{formatDuration(actualSeconds, true)}</b>
+                    <small>{item.plannedSeconds ? `${formatGoal(item.plannedSeconds)} planned` : "No duration"}</small>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        ) : <div className="category-progress-grid">
           {dashboard.categorySnapshots.map((snapshot) => {
             const category = categoryById.get(snapshot.categoryId);
             if (!category) return null;
@@ -848,41 +1310,158 @@ function TodayPage({
               <span>Add a category to start tracking focused time.</span>
             </div>
           )}
-        </div>
+        </div>}
       </section>
     </div>
+  );
+}
+
+function TodayPlan({
+  plan,
+  completions,
+  sessions,
+  categories,
+  date,
+  now,
+  running,
+  startPlanItem,
+  togglePlanCompletion,
+  openPlan,
+  openStarterPlan,
+}: {
+  plan: WeeklyPlanItem[];
+  completions: PlanCompletion[];
+  sessions: Session[];
+  categories: Category[];
+  date: Date;
+  now: number;
+  running?: Session;
+  startPlanItem: (item: WeeklyPlanItem) => void;
+  togglePlanCompletion: (item: WeeklyPlanItem) => void;
+  openPlan: () => void;
+  openStarterPlan: () => void;
+}) {
+  if (plan.length === 0) return null;
+
+  const completedCount = plan.filter((item) =>
+    isCompleteOn(item, completions, date),
+  ).length;
+  const nextItem = plan.find((item) => !isCompleteOn(item, completions, date));
+  return (
+    <aside className="card today-agenda">
+      <div className="today-agenda-heading">
+        <div>
+          <span className="eyebrow">{weekdayLabel[weekdayFor(date)].toUpperCase()} PLAN</span>
+          <h2>{nextItem ? `Next: ${nextItem.title}` : "Today is complete"}</h2>
+        </div>
+        <button className="secondary-button small-button" onClick={openPlan}>
+          Edit plan
+        </button>
+      </div>
+      <div className="today-agenda-meta">
+        <span>{completedCount}/{plan.length} complete</span>
+        {plannedSecondsFor(plan) > 0 && (
+          <span>{formatGoal(plannedSecondsFor(plan))} planned</span>
+        )}
+      </div>
+      <div className="today-agenda-list">
+        {plan.map((item) => {
+          const complete = isCompleteOn(item, completions, date);
+          const category = categories.find(
+            (candidate) => candidate.id === item.categoryId,
+          );
+          const trackedSeconds = sessions
+            .filter((session) => session.planItemId === item.id)
+            .reduce(
+              (total, session) =>
+                total + sessionSecondsForDay(session, dayKey(date), now),
+              0,
+            );
+          const isRunning = running?.planItemId === item.id;
+          return (
+            <article
+              className={`today-plan-item ${complete ? "is-complete" : ""} ${isRunning ? "is-running" : ""}`}
+              key={item.id}
+            >
+              <button
+                className="plan-check"
+                aria-label={complete ? `Reopen ${item.title}` : `Complete ${item.title}`}
+                onClick={() => togglePlanCompletion(item)}
+              >
+                {complete && <Check size={13} />}
+              </button>
+              <div className="today-plan-item-copy">
+                <div>
+                  <span className={`plan-kind plan-kind-${item.kind}`}>
+                    {item.kind === "focus" ? "FOCUS" : "TASK"}
+                  </span>
+                  <b>{item.title}</b>
+                </div>
+                <small>
+                  {[item.startTime, item.plannedSeconds && formatGoal(item.plannedSeconds)]
+                    .filter(Boolean)
+                    .join(" · ") || "Flexible"}
+                  {item.kind === "focus" && category
+                    ? ` · ${category.name}`
+                    : ""}
+                  {trackedSeconds > 0 ? ` · ${formatDuration(trackedSeconds, true)} tracked` : ""}
+                </small>
+              </div>
+              {item.kind === "focus" && !complete ? (
+                <button
+                  className="secondary-button small-button"
+                  disabled={Boolean(running && !isRunning)}
+                  onClick={() => startPlanItem(item)}
+                >
+                  <Play size={13} fill="currentColor" />
+                  {isRunning ? "Running" : "Start"}
+                </button>
+              ) : null}
+            </article>
+          );
+        })}
+      </div>
+    </aside>
   );
 }
 
 function TodayHistory({
   snapshot,
   categoryName,
+  planItemName,
+  planHistory,
 }: {
   snapshot: TodayCategorySnapshot | null;
   categoryName: string;
+  planItemName?: string;
+  planHistory: Array<{ item?: WeeklyPlanItem; seconds: number }>;
 }) {
-  const rows = [
-    { label: "Today", seconds: snapshot?.todaySeconds || 0, current: true },
-    { label: "Yesterday", seconds: snapshot?.yesterdaySeconds || 0 },
-    {
-      label: "Day before yesterday",
-      seconds: snapshot?.dayBeforeYesterdaySeconds || 0,
-    },
-  ];
+  const rows = planItemName
+    ? [
+        { label: "Today", seconds: planHistory[0]?.seconds || 0, current: true },
+        { label: "Yesterday", seconds: planHistory[1]?.seconds || 0 },
+        { label: "Day before yesterday", seconds: planHistory[2]?.seconds || 0 },
+      ]
+    : [
+        { label: "Today", seconds: snapshot?.todaySeconds || 0, current: true },
+        { label: "Yesterday", seconds: snapshot?.yesterdaySeconds || 0 },
+        { label: "Day before yesterday", seconds: snapshot?.dayBeforeYesterdaySeconds || 0 },
+      ];
+  const todayHistorySeconds = rows[0]?.seconds || 0;
+  const yesterdayHistorySeconds = rows[1]?.seconds || 0;
   return (
     <article className="card today-history-card">
       <div className="today-history-heading">
         <div>
-          <span className="eyebrow">{categoryName} HISTORY</span>
+          <span className="eyebrow">{planItemName || categoryName} HISTORY</span>
           <b>Recent rhythm</b>
         </div>
-        {snapshot?.trendSeconds !== null &&
-          snapshot?.trendSeconds !== undefined && (
+        {(planItemName || (snapshot?.trendSeconds !== null && snapshot?.trendSeconds !== undefined)) && (
             <span
-              className={`history-trend ${snapshot.trendSeconds >= 0 ? "is-positive" : "is-negative"}`}
+              className={`history-trend ${todayHistorySeconds - yesterdayHistorySeconds >= 0 ? "is-positive" : "is-negative"}`}
             >
-              {snapshot.trendSeconds >= 0 ? "+" : "−"}
-              {formatDuration(Math.abs(snapshot.trendSeconds), true)} vs yesterday
+              {todayHistorySeconds - yesterdayHistorySeconds >= 0 ? "+" : "−"}
+              {formatDuration(Math.abs(todayHistorySeconds - yesterdayHistorySeconds), true)} vs yesterday
             </span>
           )}
       </div>
@@ -894,7 +1473,7 @@ function TodayHistory({
           >
             <span>{row.label}</span>
             <b>{row.current || row.seconds ? formatDuration(row.seconds, true) : "No data yet"}</b>
-            <small>{row.current ? `/ ${formatGoal(snapshot?.goalSeconds || 0)} goal` : ""}</small>
+            <small>{row.current ? `/ ${formatGoal(planItemName ? planHistory[0]?.item?.plannedSeconds || 0 : snapshot?.goalSeconds || 0)} goal` : ""}</small>
           </div>
         ))}
       </div>
@@ -1323,6 +1902,7 @@ function CalendarPage({
   setMonth,
   sessions,
   categories,
+  weeklyPlan,
   now,
   selectedDay,
   setSelectedDay,
@@ -1335,6 +1915,7 @@ function CalendarPage({
   setMonth: (date: Date) => void;
   sessions: Session[];
   categories: Category[];
+  weeklyPlan: WeeklyPlanItem[];
   now: number;
   selectedDay: string | null;
   setSelectedDay: (key: string | null) => void;
@@ -1522,16 +2103,14 @@ function CalendarPage({
                       +{events.length - 1} more
                     </span>
                   )}
+                  <span className="day-total">
+                    {formatDuration(summary.focusedSeconds, true)}
+                  </span>
                   {summary.focusedSeconds > 0 && (
-                    <>
-                      <span className="day-total">
-                        {formatDuration(summary.focusedSeconds, true)}
-                      </span>
-                      <span
-                        className="day-intensity"
-                        style={{ opacity: 0.18 + percent / 125 }}
-                      />
-                    </>
+                    <span
+                      className="day-intensity"
+                      style={{ opacity: 0.18 + percent / 125 }}
+                    />
                   )}
                 </button>
               );
@@ -1548,6 +2127,7 @@ function CalendarPage({
           dayKey={selectedDay}
           now={now}
           categories={categories}
+          weeklyPlan={weeklyPlan}
           edit={setEditingSession}
           remove={deleteSession}
           close={() => setSelectedDay(null)}
@@ -1565,6 +2145,7 @@ function DayDrawer({
   dayKey: selectedDayKey,
   now,
   categories,
+  weeklyPlan,
   edit,
   remove,
   close,
@@ -1576,6 +2157,7 @@ function DayDrawer({
   dayKey: string;
   now: number;
   categories: Category[];
+  weeklyPlan: WeeklyPlanItem[];
   edit: (session: Session) => void;
   remove: (id: string) => void;
   close: () => void;
@@ -1645,6 +2227,10 @@ function DayDrawer({
             const category = categories.find(
               (item) => item.id === session.categoryId,
             );
+            const planItem = session.planItemId
+              ? weeklyPlan.find((item) => item.id === session.planItemId)
+              : undefined;
+            const sessionName = planItem?.title || category?.name || "Focus";
             return (
               <div className="session-row" key={session.id}>
                 <span
@@ -1653,7 +2239,7 @@ function DayDrawer({
                   {category?.icon || "✦"}
                 </span>
                 <div>
-                  <b>{category?.name || "Unknown category"}</b>
+                  <b>{sessionName}</b>
                   <small>
                     {new Date(session.startedAt).toLocaleTimeString([], {
                       hour: "numeric",
@@ -1669,14 +2255,14 @@ function DayDrawer({
                 </strong>
                 <button
                   className="icon-button compact"
-                  aria-label={`Edit ${category?.name || "session"}`}
+                  aria-label={`Edit ${sessionName}`}
                   onClick={() => edit(session)}
                 >
                   <Edit3 size={14} />
                 </button>
                 <button
                   className="icon-button compact danger-icon"
-                  aria-label={`Delete ${category?.name || "session"}`}
+                  aria-label={`Delete ${sessionName}`}
                   onClick={() => remove(session.id)}
                 >
                   <Trash2 size={14} />
@@ -1698,18 +2284,20 @@ function DayDrawer({
 function InsightsPage({
   sessions,
   categories,
+  weeklyPlan,
   now,
 }: {
   sessions: Session[];
   categories: Category[];
+  weeklyPlan: WeeklyPlanItem[];
   now: number;
 }) {
   const [range, setRange] = useState<7 | 30 | 90>(7);
   const days = periodDays(range, new Date(now));
   const previousDays = periodDays(range, addDays(new Date(now), -range));
-  const summaries = days.map((date) =>
-    summarizeDay(date, sessions, categories, now),
-  );
+  const summaries = days.map((date) => summarizeDay(date, sessions, categories, now));
+  const plannedGoalFor = (date: Date, summary: DaySummary) =>
+    Math.max(summary.goalSeconds, plannedSecondsFor(planItemsForDay(weeklyPlan, weekdayFor(date))));
   const previous = previousDays.reduce(
     (sum, date) =>
       sum + summarizeDay(date, sessions, categories, now).focusedSeconds,
@@ -1719,7 +2307,10 @@ function InsightsPage({
     (sum, summary) => sum + summary.focusedSeconds,
     0,
   );
-  const goal = summaries.reduce((sum, summary) => sum + summary.goalSeconds, 0);
+  const goal = summaries.reduce(
+    (sum, summary) => sum + plannedGoalFor(summary.date, summary),
+    0,
+  );
   const progress = goal ? Math.min(100, (total / goal) * 100) : 0;
   const best = summaries.reduce<DaySummary | null>(
     (bestDay, summary) =>
@@ -1740,7 +2331,7 @@ function InsightsPage({
   const max = Math.max(
     1,
     ...summaries.map((summary) =>
-      Math.max(summary.focusedSeconds, summary.goalSeconds),
+      Math.max(summary.focusedSeconds, plannedGoalFor(summary.date, summary)),
     ),
   );
   const delta = previous
@@ -1837,12 +2428,12 @@ function InsightsPage({
             <div
               className="chart-column"
               key={summary.key}
-              title={`${summary.date.toLocaleDateString()} · ${formatDuration(summary.focusedSeconds)} focused · ${formatGoal(summary.goalSeconds)} goal`}
+              title={`${summary.date.toLocaleDateString()} · ${formatDuration(summary.focusedSeconds)} focused · ${formatGoal(plannedGoalFor(summary.date, summary))} goal`}
             >
               <div className="chart-bars">
                 <span
                   className="chart-goal"
-                  style={{ height: `${(summary.goalSeconds / max) * 100}%` }}
+                  style={{ height: `${(plannedGoalFor(summary.date, summary) / max) * 100}%` }}
                 />
                 <span
                   className={`chart-focused ${summary.focusedSeconds > 0 ? "has-value" : ""}`}
@@ -1964,6 +2555,177 @@ function InsightsPage({
   );
 }
 
+function PlanPage({
+  categories,
+  items,
+  selectedDay,
+  setSelectedDay,
+  draftMode,
+  saveStarter,
+  discardStarter,
+  addItem,
+  editItem,
+  duplicateItem,
+  deleteItem,
+  moveItem,
+}: {
+  categories: Category[];
+  items: WeeklyPlanItem[];
+  selectedDay: Weekday;
+  setSelectedDay: (weekday: Weekday) => void;
+  draftMode: boolean;
+  saveStarter: () => void;
+  discardStarter: () => void;
+  addItem: () => void;
+  editItem: (item: WeeklyPlanItem) => void;
+  duplicateItem: (item: WeeklyPlanItem) => void;
+  deleteItem: (item: WeeklyPlanItem) => void;
+  moveItem: (id: string, direction: "up" | "down") => void;
+}) {
+  const dayItems = planItemsForDay(items, selectedDay);
+  const focusCount = items.filter((item) => item.kind === "focus").length;
+  return (
+    <div className="page-stack plan-page">
+      {draftMode && (
+        <section className="card starter-plan-banner">
+          <div>
+            <span className="eyebrow">YOUR SUGGESTED START</span>
+            <h2>Shape this rhythm before you save it.</h2>
+            <p className="muted">
+              These are editable suggestions, not a commitment. Change the
+              day, duration, or order—then save only when it feels like yours.
+            </p>
+          </div>
+          <div className="starter-plan-actions">
+            <button className="secondary-button" onClick={discardStarter}>
+              Discard
+            </button>
+            <button className="primary-button" onClick={saveStarter}>
+              <Check size={16} /> Save my weekly plan
+            </button>
+          </div>
+        </section>
+      )}
+      <section className="plan-intro">
+        <div>
+          <span className="eyebrow">REPEATS EVERY WEEK</span>
+            <h2>Plan your week</h2>
+          <p className="muted">
+            Add items to each day. Your routine repeats every week.
+          </p>
+        </div>
+        <div className="plan-intro-stats" aria-label="Weekly plan summary">
+          <span>{items.length} items</span>
+          <span>{focusCount} focus blocks</span>
+          {plannedSecondsFor(items) > 0 && (
+            <span>{formatGoal(plannedSecondsFor(items))} planned</span>
+          )}
+        </div>
+      </section>
+      <section className="card weekly-planner">
+        <div className="week-rail" role="tablist" aria-label="Choose a day to plan">
+          {WEEKDAYS.map((weekday) => {
+            const count = planItemsForDay(items, weekday).length;
+            return (
+              <button
+                className={selectedDay === weekday ? "is-selected" : ""}
+                key={weekday}
+                role="tab"
+                aria-selected={selectedDay === weekday}
+                onClick={() => setSelectedDay(weekday)}
+              >
+                <small>{weekday.slice(0, 1).toUpperCase()}</small>
+                <b>{weekdayLabel[weekday].slice(0, 3)}</b>
+                <span>{count || "—"}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="plan-day-heading">
+          <div>
+            <span className="eyebrow">{weekdayLabel[selectedDay].toUpperCase()}</span>
+            <h2>{dayItems.length ? "Today’s items" : "No items yet"}</h2>
+          </div>
+          <button className="primary-button" onClick={addItem}>
+            <Plus size={16} /> Add item
+          </button>
+        </div>
+        <div className="plan-day-list">
+          {dayItems.map((item, index) => {
+            const category = categories.find(
+              (candidate) => candidate.id === item.categoryId,
+            );
+            const unavailable = item.kind === "focus" && (!category || category.archived);
+            return (
+              <article className="plan-editor-row" key={item.id}>
+                <span className="plan-order" aria-label={`Position ${index + 1}`}>
+                  {String(index + 1).padStart(2, "0")}
+                </span>
+                <div className="plan-editor-copy">
+                  <div>
+                    <span className={`plan-kind plan-kind-${item.kind}`}>
+                      {item.kind === "focus" ? "FOCUS" : "TASK"}
+                    </span>
+                    <b>{item.title}</b>
+                  </div>
+                  <small>
+                    {[item.startTime, item.plannedSeconds && formatGoal(item.plannedSeconds)]
+                      .filter(Boolean)
+                      .join(" · ") || "Flexible"}
+                    {item.kind === "focus" && category
+                      ? ` · ${category.name}`
+                      : ""}
+                    {unavailable ? " · Needs an active category" : ""}
+                  </small>
+                </div>
+                <div className="plan-row-actions">
+                  <button
+                    className="icon-button"
+                    aria-label={`Move ${item.title} up`}
+                    disabled={index === 0}
+                    onClick={() => moveItem(item.id, "up")}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    className="icon-button"
+                    aria-label={`Move ${item.title} down`}
+                    disabled={index === dayItems.length - 1}
+                    onClick={() => moveItem(item.id, "down")}
+                  >
+                    ↓
+                  </button>
+                  <button className="secondary-button small-button" onClick={() => editItem(item)}>
+                    <Edit3 size={13} /> Edit
+                  </button>
+                  <button className="secondary-button small-button" onClick={() => duplicateItem(item)}>
+                    Duplicate
+                  </button>
+                  <button
+                    className="icon-button"
+                    aria-label={`Remove ${item.title}`}
+                    onClick={() => deleteItem(item)}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+          {dayItems.length === 0 && (
+            <div className="plan-empty-state">
+              <span>Nothing is scheduled here yet.</span>
+              <button className="secondary-button small-button" onClick={addItem}>
+                Add the first item
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function CategoriesPage({
   categories,
   sessions,
@@ -1972,6 +2734,17 @@ function CategoriesPage({
   openManual,
   editCategory,
   deleteCategory,
+  scheduleItems,
+  scheduleDay,
+  setScheduleDay,
+  scheduleDraft,
+  saveSchedule,
+  discardSchedule,
+  addScheduleItem,
+  editScheduleItem,
+  duplicateScheduleItem,
+  deleteScheduleItem,
+  moveScheduleItem,
 }: {
   categories: Category[];
   sessions: Session[];
@@ -1980,6 +2753,17 @@ function CategoriesPage({
   openManual: () => void;
   editCategory: (category: Category) => void;
   deleteCategory: (category: Category) => void;
+  scheduleItems: WeeklyPlanItem[];
+  scheduleDay: Weekday;
+  setScheduleDay: (weekday: Weekday) => void;
+  scheduleDraft: boolean;
+  saveSchedule: () => void;
+  discardSchedule: () => void;
+  addScheduleItem: () => void;
+  editScheduleItem: (item: WeeklyPlanItem) => void;
+  duplicateScheduleItem: (item: WeeklyPlanItem) => void;
+  deleteScheduleItem: (item: WeeklyPlanItem) => void;
+  moveScheduleItem: (id: string, direction: "up" | "down") => void;
 }) {
   const [name, setName] = useState("");
   const [hours, setHours] = useState(1);
@@ -2008,7 +2792,7 @@ function CategoriesPage({
   };
   const visible = categories.filter((category) => !category.archived);
   return (
-    <div className="page-stack">
+    <div className="page-stack categories-page">
       <section className="card category-create">
         <div>
           <span className="eyebrow">BUILD YOUR DAY</span>
@@ -2117,6 +2901,31 @@ function CategoriesPage({
           />
         )}
       </section>
+      <section className="category-schedule-section">
+        <div className="section-heading category-schedule-heading">
+          <div>
+            <span className="eyebrow">WEEKLY SCHEDULE</span>
+            <h2>Your weekly routine</h2>
+            <p className="muted">
+              Set Monday–Sunday once. It repeats every week.
+            </p>
+          </div>
+        </div>
+        <PlanPage
+          categories={categories}
+          items={scheduleItems}
+          selectedDay={scheduleDay}
+          setSelectedDay={setScheduleDay}
+          draftMode={scheduleDraft}
+          saveStarter={saveSchedule}
+          discardStarter={discardSchedule}
+          addItem={addScheduleItem}
+          editItem={editScheduleItem}
+          duplicateItem={duplicateScheduleItem}
+          deleteItem={deleteScheduleItem}
+          moveItem={moveScheduleItem}
+        />
+      </section>
     </div>
   );
 }
@@ -2210,6 +3019,7 @@ function Palette({
   const [query, setQuery] = useState("");
   const actions = [
     { label: "Go to Today", group: "Navigate", run: () => setPage("today") },
+    { label: "Go to Plan", group: "Navigate", run: () => setPage("plan") },
     {
       label: "Go to Calendar",
       group: "Navigate",
@@ -2370,6 +3180,159 @@ function DurationFields({
     </div>
   );
 }
+function PlanItemModal({
+  editor,
+  categories,
+  items,
+  close,
+  save,
+}: {
+  editor: PlanEditor;
+  categories: Category[];
+  items: WeeklyPlanItem[];
+  close: () => void;
+  save: (draft: PlanItemDraft) => void;
+}) {
+  const source = editor.item || editor.copyFrom;
+  const [kind, setKind] = useState<WeeklyPlanItem["kind"]>(
+    source?.kind || "focus",
+  );
+  const [title, setTitle] = useState(source?.title || "");
+  const [weekday, setWeekday] = useState<Weekday>(editor.weekday);
+  const [categoryId, setCategoryId] = useState(
+    source?.categoryId || categories[0]?.id || "",
+  );
+  const [startTime, setStartTime] = useState(source?.startTime || "");
+  const initialSeconds = source?.plannedSeconds || 0;
+  const [hours, setHours] = useState(Math.floor(initialSeconds / 3600));
+  const [minutes, setMinutes] = useState(
+    Math.floor((initialSeconds % 3600) / 60),
+  );
+  const [seconds, setSeconds] = useState(initialSeconds % 60);
+  const [placement, setPlacement] = useState(
+    editor.item ? "__keep" : "__end",
+  );
+  const [error, setError] = useState("");
+  const dayItems = planItemsForDay(items, weekday).filter(
+    (item) => item.id !== editor.item?.id,
+  );
+  const saveItem = (event: FormEvent) => {
+    event.preventDefault();
+    const normalizedTitle = title.trim();
+    const plannedSeconds = hours * 3600 + minutes * 60 + seconds;
+    if (!normalizedTitle) {
+      setError("Give this plan item a clear name.");
+      return;
+    }
+    if (plannedSeconds <= 0) {
+      setError("Add a duration.");
+      return;
+    }
+    const existingDaySeconds = dayItems.reduce(
+      (total, item) => total + (item.plannedSeconds || 0),
+      0,
+    );
+    if (existingDaySeconds + plannedSeconds > 24 * 60 * 60) {
+      setError("A day cannot contain more than 24 hours.");
+      return;
+    }
+    save({
+      kind,
+      title: normalizedTitle,
+      weekday,
+      categoryId: kind === "focus" ? categoryId : undefined,
+      startTime: startTime || undefined,
+      plannedSeconds,
+      placement,
+    });
+  };
+  return (
+    <div className="modal-backdrop">
+      <form className="modal card plan-item-modal" onSubmit={saveItem}>
+        <DialogHeader
+          eyebrow={editor.item ? "EDIT PLAN ITEM" : editor.copyFrom ? "DUPLICATE PLAN ITEM" : "ADD TO WEEKLY PLAN"}
+          title={editor.item ? "Refine the plan" : "Give this block a place"}
+          close={close}
+        />
+        <div className="plan-kind-picker" role="group" aria-label="Plan item type">
+          <button
+            type="button"
+            className={kind === "focus" ? "is-selected" : ""}
+            onClick={() => setKind("focus")}
+          >
+            <Focus size={15} /> Focus block
+          </button>
+          <button
+            type="button"
+            className={kind === "task" ? "is-selected" : ""}
+            onClick={() => setKind("task")}
+          >
+            <Check size={15} /> Task
+          </button>
+        </div>
+        <label className="field">
+          <span>{kind === "focus" ? "What will you focus on?" : "What needs doing?"}</span>
+          <input
+            autoFocus
+            value={title}
+            onChange={(event) => setTitle(event.target.value)}
+            placeholder={kind === "focus" ? "e.g. Deep research" : "e.g. Send project update"}
+          />
+        </label>
+        <div className="form-grid plan-time-grid">
+          <label className="field">
+            <span>Day</span>
+            <select
+              value={weekday}
+              onChange={(event) => setWeekday(event.target.value as Weekday)}
+            >
+              {WEEKDAYS.map((day) => (
+                <option key={day} value={day}>
+                  {weekdayLabel[day]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <span>Start time <small>optional</small></span>
+            <input
+              type="time"
+              value={startTime}
+              onChange={(event) => setStartTime(event.target.value)}
+            />
+          </label>
+        </div>
+        <DurationFields
+          prefix="Duration"
+          hours={hours}
+          minutes={minutes}
+          seconds={seconds}
+          setHours={setHours}
+          setMinutes={setMinutes}
+          setSeconds={setSeconds}
+        />
+        <label className="field">
+          <span>Place it</span>
+          <select value={placement} onChange={(event) => setPlacement(event.target.value)}>
+            {editor.item && <option value="__keep">Keep current position</option>}
+            <option value="__start">At the start of {weekdayLabel[weekday]}</option>
+            <option value="__end">At the end of {weekdayLabel[weekday]}</option>
+            {dayItems.map((item) => (
+              <option key={item.id} value={item.id}>
+                After {item.title}
+              </option>
+            ))}
+          </select>
+        </label>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <button className="primary-button full-button" type="submit">
+          <Check size={16} /> {editor.item ? "Save changes" : "Add to plan"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
 function ManualModal({
   categories,
   close,

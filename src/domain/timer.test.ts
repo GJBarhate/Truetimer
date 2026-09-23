@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { createSession, pauseSession, resumeSession, stopSession } from "./timer";
+import {
+  createSession,
+  pauseSession,
+  resumeSession,
+  selectActiveSession,
+  stopSession,
+} from "./timer";
 import { sessionSeconds } from "./time";
 
 describe("timer lifecycle", () => {
@@ -15,6 +21,33 @@ describe("timer lifecycle", () => {
       { start: "2026-08-22T09:00:00.000Z", end: "2026-08-22T09:25:00.000Z" },
       { start: "2026-08-22T09:30:00.000Z", end: "2026-08-22T09:40:00.000Z" },
     ]);
+  });
+
+  it("keeps the optional planned focus block on the session", () => {
+    expect(
+      createSession("session", "writing", "2026-08-22T09:00:00.000Z", "plan-1", "Writing block"),
+    ).toMatchObject({ planItemId: "plan-1", label: "Writing block" });
+  });
+
+  it("keeps the explicitly selected session instead of reverting to the first record", () => {
+    const first = createSession("a", "writing", "2026-08-22T09:00:00.000Z");
+    const second = createSession("b", "coding", "2026-08-22T10:00:00.000Z");
+    expect(selectActiveSession([first, second], "b")?.id).toBe("b");
+  });
+
+  it("falls back deterministically after reload: running first, then newest paused", () => {
+    const oldPaused = pauseSession(
+      createSession("a", "writing", "2026-08-22T09:00:00.000Z"),
+      "2026-08-22T09:05:00.000Z",
+    );
+    const newestPaused = pauseSession(
+      createSession("b", "coding", "2026-08-22T11:00:00.000Z"),
+      "2026-08-22T11:05:00.000Z",
+    );
+    const running = createSession("c", "research", "2026-08-22T08:00:00.000Z");
+    expect(selectActiveSession([oldPaused, newestPaused, running])?.id).toBe("c");
+    expect(selectActiveSession([oldPaused, newestPaused])?.id).toBe("b");
+    expect(selectActiveSession([oldPaused, newestPaused], "missing")).toBe(newestPaused);
   });
 
   it("makes repeated controls safe and idempotent", () => {
