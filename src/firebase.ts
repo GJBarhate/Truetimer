@@ -22,7 +22,7 @@ import {
   setDoc,
   type Unsubscribe,
 } from "firebase/firestore";
-import type { Session } from "./domain/types";
+import type { Category, PlanCompletion, Preferences, Session, WeeklyPlanItem } from "./domain/types";
 
 const config = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -70,6 +70,11 @@ export const signOutUser = () => auth ? signOut(auth) : Promise.resolve();
 export type CloudTimer = {
   sessions: Session[];
   activeSessionId: string | null;
+  categories: Category[];
+  weeklyPlan: WeeklyPlanItem[];
+  planCompletions: PlanCompletion[];
+  preferences: Preferences;
+  missingFields?: { categories?: boolean; weeklyPlan?: boolean; planCompletions?: boolean; preferences?: boolean };
 };
 
 const decodeSessions = (value: unknown): Session[] => {
@@ -100,6 +105,18 @@ const decodeTimer = (data: Record<string, unknown> | undefined): CloudTimer | nu
   return {
     sessions: decodeSessions(data.sessions),
     activeSessionId: typeof data.activeSessionId === "string" ? data.activeSessionId : null,
+    categories: Array.isArray(data.categories) ? data.categories as Category[] : [],
+    weeklyPlan: Array.isArray(data.weeklyPlan) ? data.weeklyPlan as WeeklyPlanItem[] : [],
+    planCompletions: Array.isArray(data.planCompletions) ? data.planCompletions as PlanCompletion[] : [],
+    preferences: data.preferences && typeof data.preferences === "object"
+      ? data.preferences as Preferences
+      : { theme: "system", showFestivals: true, marathiLabels: true, reducedMotion: false },
+    missingFields: {
+      categories: !("categories" in data),
+      weeklyPlan: !("weeklyPlan" in data),
+      planCompletions: !("planCompletions" in data),
+      preferences: !("preferences" in data),
+    },
   };
 };
 

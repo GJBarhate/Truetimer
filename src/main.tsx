@@ -230,8 +230,14 @@ function App() {
   const cloudReady = useRef(false);
   const cloudSignature = useRef("");
 
-  const timerSignature = (nextSessions: Session[], nextActiveId: string | null) =>
-    JSON.stringify({ sessions: nextSessions, activeSessionId: nextActiveId });
+  const workspaceSignature = (workspace: {
+    sessions: Session[];
+    activeSessionId: string | null;
+    categories: Category[];
+    weeklyPlan: WeeklyPlanItem[];
+    planCompletions: PlanCompletion[];
+    preferences: Preferences;
+  }) => JSON.stringify(workspace);
 
   const friendlyCloudError = (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error || "");
@@ -294,6 +300,9 @@ function App() {
     if (loadCloudOwner() !== user.uid) {
       setSessions([]);
       setActiveSessionId(null);
+      setCategories([]);
+      setWeeklyPlan([]);
+      setPlanCompletions([]);
     }
     setCloudStatus("loading");
     let cancelled = false;
@@ -306,25 +315,79 @@ function App() {
           const canMigrateLocal = !localOwner || localOwner === user.uid;
           const initialSessions = canMigrateLocal ? sessions : [];
           const initialActiveId = canMigrateLocal ? activeSessionId : null;
-          cloudSignature.current = timerSignature(initialSessions, initialActiveId);
+          const initialCategories = canMigrateLocal ? categories : [];
+          const initialWeeklyPlan = canMigrateLocal ? weeklyPlan : [];
+          const initialPlanCompletions = canMigrateLocal ? planCompletions : [];
+          const initialPreferences = canMigrateLocal ? preferences : {
+            theme: "system" as ThemeMode,
+            showFestivals: true,
+            marathiLabels: true,
+            reducedMotion: false,
+          };
+          cloudSignature.current = workspaceSignature({
+            sessions: initialSessions,
+            activeSessionId: initialActiveId,
+            categories: initialCategories,
+            weeklyPlan: initialWeeklyPlan,
+            planCompletions: initialPlanCompletions,
+            preferences: initialPreferences,
+          });
           if (!canMigrateLocal) {
             setSessions([]);
             setActiveSessionId(null);
+            setCategories([]);
+            setWeeklyPlan([]);
+            setPlanCompletions([]);
+            setPreferences(initialPreferences);
           }
-          await saveTimer(user.uid, { sessions: initialSessions, activeSessionId: initialActiveId });
+          await saveTimer(user.uid, {
+            sessions: initialSessions,
+            activeSessionId: initialActiveId,
+            categories: initialCategories,
+            weeklyPlan: initialWeeklyPlan,
+            planCompletions: initialPlanCompletions,
+            preferences: initialPreferences,
+          });
         } else if (!cancelled) {
-          cloudSignature.current = timerSignature(cloud.sessions, cloud.activeSessionId);
-          setSessions(cloud.sessions);
-          setActiveSessionId(cloud.activeSessionId);
+          const localOwner = loadCloudOwner();
+          const canBackfill = localOwner === user.uid;
+          const merged = {
+            sessions: cloud.sessions,
+            activeSessionId: cloud.activeSessionId,
+            categories: canBackfill && cloud.missingFields?.categories ? categories : cloud.categories,
+            weeklyPlan: canBackfill && cloud.missingFields?.weeklyPlan ? weeklyPlan : cloud.weeklyPlan,
+            planCompletions: canBackfill && cloud.missingFields?.planCompletions ? planCompletions : cloud.planCompletions,
+            preferences: canBackfill && cloud.missingFields?.preferences ? preferences : cloud.preferences,
+          };
+          cloudSignature.current = workspaceSignature(merged);
+          if (canBackfill && cloud.missingFields && Object.values(cloud.missingFields).some(Boolean)) {
+            await saveTimer(user.uid, merged);
+          }
+          setSessions(merged.sessions);
+          setActiveSessionId(merged.activeSessionId);
+          setCategories(merged.categories);
+          setWeeklyPlan(merged.weeklyPlan);
+          setPlanCompletions(merged.planCompletions);
+          setPreferences(merged.preferences);
         }
         saveCloudOwner(user.uid);
         cloudReady.current = true;
         unsubscribe = subscribeToTimer(user.uid, (cloudData) => {
           if (cancelled) return;
-          const next = cloudData || { sessions: [], activeSessionId: null };
-          cloudSignature.current = timerSignature(next.sessions, next.activeSessionId);
+          const next = cloudData || {
+            sessions: [], activeSessionId: null, categories: [], weeklyPlan: [],
+            planCompletions: [], preferences: {
+              theme: "system" as ThemeMode, showFestivals: true,
+              marathiLabels: true, reducedMotion: false,
+            },
+          };
+          cloudSignature.current = workspaceSignature(next);
           setSessions(next.sessions);
           setActiveSessionId(next.activeSessionId);
+          setCategories(next.categories);
+          setWeeklyPlan(next.weeklyPlan);
+          setPlanCompletions(next.planCompletions);
+          setPreferences(next.preferences);
           setCloudStatus("ready");
           setCloudError("");
         }, (error) => {
@@ -338,6 +401,10 @@ function App() {
         if (localOwner !== user.uid) {
           setSessions([]);
           setActiveSessionId(null);
+          setCategories([]);
+          setWeeklyPlan([]);
+          setPlanCompletions([]);
+          setPreferences({ theme: "system", showFestivals: true, marathiLabels: true, reducedMotion: false });
         }
         cloudReady.current = true;
         setCloudStatus("offline");
@@ -348,11 +415,18 @@ function App() {
     return () => { cancelled = true; unsubscribe(); };
   }, [user]);
 
-  const cloudWrite = (nextSessions: Session[], nextActiveId: string | null) => {
-    const signature = timerSignature(nextSessions, nextActiveId);
+  const cloudWrite = (workspace: {
+    sessions: Session[];
+    activeSessionId: string | null;
+    categories: Category[];
+    weeklyPlan: WeeklyPlanItem[];
+    planCompletions: PlanCompletion[];
+    preferences: Preferences;
+  }) => {
+    const signature = workspaceSignature(workspace);
     if (user && cloudReady.current && signature !== cloudSignature.current) {
       cloudSignature.current = signature;
-      void saveTimer(user.uid, { sessions: nextSessions, activeSessionId: nextActiveId })
+      void saveTimer(user.uid, workspace)
       .catch((error) => setCloudError(error instanceof Error ? error.message : "Unable to save timer data."));
     }
   };
@@ -360,8 +434,8 @@ function App() {
   useEffect(() => migrateStorage(), []);
   useEffect(() => {
     saveJson(STORAGE_KEYS.sessions, sessions);
-    cloudWrite(sessions, activeSessionId);
-  }, [sessions]);
+    if (user) cloudWrite({ sessions, activeSessionId, categories, weeklyPlan, planCompletions, preferences });
+  }, [activeSessionId, categories, planCompletions, preferences, sessions, user, weeklyPlan]);
   useEffect(() => {
     saveJson(STORAGE_KEYS.categories, categories);
   }, [categories]);
@@ -764,10 +838,6 @@ function App() {
     URL.revokeObjectURL(link.href);
     notify("CSV exported.");
   };
-
-  useEffect(() => {
-    if (user && cloudReady.current) cloudWrite(sessions, activeSessionId);
-  }, [activeSessionId, user]);
 
   if (authLoading) return <AuthScreen loading />;
   if (!firebaseConfigured) return <AuthScreen error="Firebase is not configured. Copy .env.example to .env.local and add the Firebase Console values." />;
