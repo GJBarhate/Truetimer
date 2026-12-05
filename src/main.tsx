@@ -79,11 +79,12 @@ import {
 import { WEEKDAYS } from "./domain/types";
 import {
   firebaseConfigured,
-  finishGoogleRedirect,
+  createAccountWithEmail,
   onUserChanged,
   readTimer,
+  resetPasswordForEmail,
   saveTimer,
-  signInWithGoogle,
+  signInWithEmail,
   signOutUser,
   subscribeToTimer,
   waitForAuthState,
@@ -269,19 +270,6 @@ function App() {
       window.clearTimeout(timeout);
       setAuthLoading(false);
       setAuthError(error instanceof Error ? error.message : "Authentication could not be initialized.");
-    });
-    void finishGoogleRedirect().catch((error) => {
-      const code = error && typeof error === "object" && "code" in error
-        ? String((error as { code?: unknown }).code)
-        : "";
-      setAuthError(code === "auth/configuration-not-found" || code === "auth/internal-error"
-        ? "Firebase Authentication is not configured for this project. In Firebase Console, enable Google sign-in, then download the current Web app config again."
-        : code === "auth/popup-blocked"
-          ? "Google sign-in was blocked by the browser. Allow popups for localhost and try again."
-          : code === "auth/popup-closed-by-user"
-            ? "The Google sign-in window was closed before sign-in finished."
-            : error instanceof Error ? error.message : "Google sign-in could not be completed.");
-      setAuthLoading(false);
     });
     // Keep the sign-in screen actionable even if browser storage delays an
     // auth callback. A restored user is applied by the listener above.
@@ -782,20 +770,31 @@ function App() {
 
   if (authLoading) return <AuthScreen loading />;
   if (!firebaseConfigured) return <AuthScreen error="Firebase is not configured. Copy .env.example to .env.local and add the Firebase Console values." />;
-  if (!user) return <AuthScreen error={authError} onSignIn={() => {
+  if (!user) return <AuthScreen error={authError} onAuthenticate={async (email, password, mode) => {
     setAuthError("");
-    void signInWithGoogle().catch((error) => {
+    try {
+      if (mode === "register") await createAccountWithEmail(email, password);
+      else await signInWithEmail(email, password);
+    } catch (error) {
       const code = error && typeof error === "object" && "code" in error
         ? String((error as { code?: unknown }).code)
         : "";
       setAuthError(code === "auth/configuration-not-found" || code === "auth/internal-error"
-        ? "Firebase Authentication is not configured for this project. Enable Google sign-in, then refresh the Web app config in Firebase Console."
-        : code === "auth/popup-blocked"
-          ? "Google sign-in was blocked by the browser. Allow popups for localhost and try again."
-          : code === "auth/popup-closed-by-user"
-            ? "The Google sign-in window was closed before sign-in finished."
-            : error instanceof Error ? error.message : "Google sign-in failed.");
-    });
+        ? "Firebase Authentication is not configured for this project. Check the Vercel environment variables and Firebase Console."
+        : code === "auth/invalid-credential" || code === "auth/wrong-password" || code === "auth/user-not-found"
+          ? "Email or password is incorrect."
+          : code === "auth/email-already-in-use"
+            ? "An account with this email already exists. Sign in instead."
+            : code === "auth/weak-password"
+              ? "Use a password with at least 6 characters."
+              : code === "auth/invalid-email"
+                ? "Enter a valid email address."
+                : error instanceof Error ? error.message : "Authentication failed.");
+    }
+  }} onResetPassword={async (email) => {
+    setAuthError("");
+    try { await resetPasswordForEmail(email); setAuthError("Password reset email sent. Check your inbox."); }
+    catch (error) { setAuthError(error instanceof Error ? error.message : "Unable to send the reset email."); }
   }} />;
   const nav = [
     ["today", "Today", LayoutDashboard],
@@ -3825,7 +3824,28 @@ function ToastStack({
   );
 }
 
-function AuthScreen({ loading, error, onSignIn }: { loading?: boolean; error?: string; onSignIn?: () => void }) {
+function AuthScreen({
+  loading,
+  error,
+  onAuthenticate,
+  onResetPassword,
+}: {
+  loading?: boolean;
+  error?: string;
+  onAuthenticate?: (email: string, password: string, mode: "login" | "register") => Promise<void>;
+  onResetPassword?: (email: string) => Promise<void>;
+}) {
+  const [mode, setMode] = useState<"login" | "register">("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!onAuthenticate || !email.trim() || password.length < 6) return;
+    setSubmitting(true);
+    try { await onAuthenticate(email.trim(), password, mode); }
+    finally { setSubmitting(false); }
+  };
   return (
     <div className="auth-screen">
       <div className="auth-card card">
@@ -3835,13 +3855,22 @@ function AuthScreen({ loading, error, onSignIn }: { loading?: boolean; error?: s
         </div>
         <span className="eyebrow">YOUR FOCUS, EVERYWHERE</span>
         <h1>{loading ? "Checking your workspace" : "Keep your focus in sync"}</h1>
-        <p className="auth-copy">{loading ? "Restoring your secure workspace…" : "Sign in with Google to carry your timer across devices."}</p>
+        <p className="auth-copy">{loading ? "Restoring your secure workspace…" : "Use your email to carry your timer across devices."}</p>
         {error && <div className="auth-error" role="alert"><b>Sign-in needs attention</b><span>{error}</span></div>}
-        {!loading && onSignIn && <button className="primary-button full-button auth-button" onClick={onSignIn}>
-          <span className="google-glyph">G</span>
-          Continue with Google
-        </button>}
-        {!loading && <span className="auth-footnote">Your timer data stays private to your Google account.</span>}
+        {!loading && onAuthenticate && <form className="auth-form" onSubmit={submit}>
+          <label className="field"><span>Email</span><input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required /></label>
+          <label className="field"><span>Password</span><input type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} value={password} onChange={(event) => setPassword(event.target.value)} minLength={6} required /></label>
+          <button className="primary-button full-button auth-button" type="submit" disabled={submitting}>
+            {submitting ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}
+          </button>
+          <div className="auth-links">
+            <button type="button" onClick={() => setMode(mode === "login" ? "register" : "login")}>
+              {mode === "login" ? "Create an account" : "Already have an account? Sign in"}
+            </button>
+            {mode === "login" && <button type="button" onClick={() => email.trim() && void onResetPassword?.(email.trim())}>Forgot password?</button>}
+          </div>
+        </form>}
+        {!loading && <span className="auth-footnote">Your timer data stays private to your account.</span>}
       </div>
     </div>
   );

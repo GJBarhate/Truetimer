@@ -1,8 +1,9 @@
 import { getApp, getApps, initializeApp } from "firebase/app";
 import {
   getAuth,
-  GoogleAuthProvider,
-  signInWithPopup,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
   signOut,
   onAuthStateChanged,
   type User,
@@ -43,14 +44,20 @@ export const db = app ? (() => {
     return getFirestore(app);
   }
 })() : null;
-export const googleProvider = new GoogleAuthProvider();
 export type AuthUser = User;
 
-export const signInWithGoogle = () => {
+export const signInWithEmail = (email: string, password: string) => {
   if (!auth) throw new Error("Firebase is not configured. Add the VITE_FIREBASE_* values.");
-  return signInWithPopup(auth, googleProvider);
+  return signInWithEmailAndPassword(auth, email, password);
 };
-export const finishGoogleRedirect = () => Promise.resolve(null);
+export const createAccountWithEmail = (email: string, password: string) => {
+  if (!auth) throw new Error("Firebase is not configured. Add the VITE_FIREBASE_* values.");
+  return createUserWithEmailAndPassword(auth, email, password);
+};
+export const resetPasswordForEmail = (email: string) => {
+  if (!auth) throw new Error("Firebase is not configured. Add the VITE_FIREBASE_* values.");
+  return sendPasswordResetEmail(auth, email);
+};
 export const signOutUser = () => auth ? signOut(auth) : Promise.resolve();
 
 export type CloudTimer = {
