@@ -84,6 +84,7 @@ import {
   readTimer,
   resetPasswordForEmail,
   saveTimer,
+  signInWithGoogle,
   signInWithEmail,
   signOutUser,
   subscribeToTimer,
@@ -770,7 +771,18 @@ function App() {
 
   if (authLoading) return <AuthScreen loading />;
   if (!firebaseConfigured) return <AuthScreen error="Firebase is not configured. Copy .env.example to .env.local and add the Firebase Console values." />;
-  if (!user) return <AuthScreen error={authError} onAuthenticate={async (email, password, mode) => {
+  if (!user) return <AuthScreen error={authError} onGoogleSignIn={async () => {
+    setAuthError("");
+    try { await signInWithGoogle(); }
+    catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+      setAuthError(code === "auth/popup-blocked"
+        ? "Allow popups for this site and try Google sign-in again."
+        : code === "auth/popup-closed-by-user"
+          ? "Google sign-in was cancelled."
+          : error instanceof Error ? error.message : "Google sign-in failed.");
+    }
+  }} onAuthenticate={async (email, password, mode) => {
     setAuthError("");
     try {
       if (mode === "register") await createAccountWithEmail(email, password);
@@ -3828,11 +3840,13 @@ function AuthScreen({
   loading,
   error,
   onAuthenticate,
+  onGoogleSignIn,
   onResetPassword,
 }: {
   loading?: boolean;
   error?: string;
   onAuthenticate?: (email: string, password: string, mode: "login" | "register") => Promise<void>;
+  onGoogleSignIn?: () => Promise<void>;
   onResetPassword?: (email: string) => Promise<void>;
 }) {
   const [mode, setMode] = useState<"login" | "register">("login");
@@ -3870,6 +3884,13 @@ function AuthScreen({
             {mode === "login" && <button type="button" onClick={() => email.trim() && void onResetPassword?.(email.trim())}>Forgot password?</button>}
           </div>
         </form>}
+        {!loading && onGoogleSignIn && <>
+          <div className="auth-divider"><span>or</span></div>
+          <button className="secondary-button full-button auth-google-button" type="button" onClick={() => void onGoogleSignIn()}>
+            <span className="google-glyph">G</span>
+            Continue with Google
+          </button>
+        </>}
         {!loading && <span className="auth-footnote">Your timer data stays private to your account.</span>}
       </div>
     </div>

@@ -2,8 +2,10 @@ import { getApp, getApps, initializeApp } from "firebase/app";
 import {
   getAuth,
   createUserWithEmailAndPassword,
+  GoogleAuthProvider,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
+  signInWithPopup,
   signOut,
   onAuthStateChanged,
   type User,
@@ -45,10 +47,15 @@ export const db = app ? (() => {
   }
 })() : null;
 export type AuthUser = User;
+export const googleProvider = new GoogleAuthProvider();
 
 export const signInWithEmail = (email: string, password: string) => {
   if (!auth) throw new Error("Firebase is not configured. Add the VITE_FIREBASE_* values.");
   return signInWithEmailAndPassword(auth, email, password);
+};
+export const signInWithGoogle = () => {
+  if (!auth) throw new Error("Firebase is not configured. Add the VITE_FIREBASE_* values.");
+  return signInWithPopup(auth, googleProvider);
 };
 export const createAccountWithEmail = (email: string, password: string) => {
   if (!auth) throw new Error("Firebase is not configured. Add the VITE_FIREBASE_* values.");

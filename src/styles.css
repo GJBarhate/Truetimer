@@ -2600,6 +2600,9 @@ input::placeholder {
 .auth-links { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .auth-links button { color: var(--primary-strong); font-size: 12px; text-align: left; }
 .auth-links button:hover { text-decoration: underline; }
+.auth-divider { display: flex; align-items: center; gap: 10px; margin: 18px 0 0; color: var(--text-tertiary); font-size: 11px; }
+.auth-divider::before, .auth-divider::after { content: ""; height: 1px; flex: 1; background: var(--border); }
+.auth-google-button { justify-content: center; gap: 10px; margin-top: 12px; }
 .google-glyph {
   display: inline-grid;
   width: 20px;
