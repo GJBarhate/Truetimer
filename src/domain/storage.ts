@@ -18,6 +18,7 @@ export const STORAGE_KEYS = {
   theme: "truetime-theme",
   version: "tt-schema-version",
   cloudOwner: "tt-cloud-owner",
+  cloudSignature: "tt-cloud-signature",
 } as const;
 
 export const initialCategories: Category[] = [];
@@ -212,6 +213,16 @@ export const saveCloudOwner = (uid: string) => {
   } catch {
     /* private browsing or quota limits */
   }
+};
+
+export const loadCloudSignature = () => {
+  try { return localStorage.getItem(STORAGE_KEYS.cloudSignature); }
+  catch { return null; }
+};
+
+export const saveCloudSignature = (signature: string) => {
+  try { localStorage.setItem(STORAGE_KEYS.cloudSignature, signature); }
+  catch { /* private browsing or quota limits */ }
 };
 
 export const migrateStorage = () => {

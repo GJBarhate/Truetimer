@@ -59,6 +59,7 @@ import { buildTodayDashboard } from "./domain/today";
 import {
   loadCategories,
   loadCloudOwner,
+  loadCloudSignature,
   loadPreferences,
   loadPlanCompletions,
   loadSessions,
@@ -67,6 +68,7 @@ import {
   migrateStorage,
   saveJson,
   saveCloudOwner,
+  saveCloudSignature,
   STORAGE_KEYS,
 } from "./domain/storage";
 import {
@@ -230,6 +232,14 @@ function App() {
   const cloudReady = useRef(false);
   const cloudSignature = useRef("");
   const cloudWriteQueue = useRef(Promise.resolve());
+  const pendingWorkspace = useRef<{
+    sessions: Session[];
+    activeSessionId: string | null;
+    categories: Category[];
+    weeklyPlan: WeeklyPlanItem[];
+    planCompletions: PlanCompletion[];
+    preferences: Preferences;
+  } | null>(null);
 
   const workspaceSignature = (workspace: {
     sessions: Session[];
@@ -293,6 +303,7 @@ function App() {
     cloudReady.current = false;
     cloudSignature.current = "";
     cloudWriteQueue.current = Promise.resolve();
+    pendingWorkspace.current = null;
     if (!user) {
       setCloudStatus("loading");
       return;
@@ -350,20 +361,28 @@ function App() {
             planCompletions: initialPlanCompletions,
             preferences: initialPreferences,
           });
+          saveCloudSignature(cloudSignature.current);
         } else if (!cancelled) {
           const localOwner = loadCloudOwner();
           const canBackfill = localOwner === user.uid;
-          const merged = {
-            sessions: cloud.sessions,
-            activeSessionId: cloud.activeSessionId,
-            categories: canBackfill && cloud.missingFields?.categories ? categories : cloud.categories,
-            weeklyPlan: canBackfill && cloud.missingFields?.weeklyPlan ? weeklyPlan : cloud.weeklyPlan,
-            planCompletions: canBackfill && cloud.missingFields?.planCompletions ? planCompletions : cloud.planCompletions,
-            preferences: canBackfill && cloud.missingFields?.preferences ? preferences : cloud.preferences,
-          };
+          const localWorkspace = { sessions, activeSessionId, categories, weeklyPlan, planCompletions, preferences };
+          const localSignature = workspaceSignature(localWorkspace);
+          const lastSyncedSignature = loadCloudSignature();
+          const localHasUnsyncedChanges = canBackfill && lastSyncedSignature !== null && localSignature !== lastSyncedSignature;
+          const merged = localHasUnsyncedChanges
+            ? localWorkspace
+            : {
+                sessions: cloud.sessions,
+                activeSessionId: cloud.activeSessionId,
+                categories: canBackfill && cloud.missingFields?.categories ? categories : cloud.categories,
+                weeklyPlan: canBackfill && cloud.missingFields?.weeklyPlan ? weeklyPlan : cloud.weeklyPlan,
+                planCompletions: canBackfill && cloud.missingFields?.planCompletions ? planCompletions : cloud.planCompletions,
+                preferences: canBackfill && cloud.missingFields?.preferences ? preferences : cloud.preferences,
+              };
           cloudSignature.current = workspaceSignature(merged);
-          if (canBackfill && cloud.missingFields && Object.values(cloud.missingFields).some(Boolean)) {
+          if (localHasUnsyncedChanges || (canBackfill && cloud.missingFields && Object.values(cloud.missingFields).some(Boolean))) {
             await saveTimer(user.uid, merged);
+            saveCloudSignature(cloudSignature.current);
           }
           setSessions(merged.sessions);
           setActiveSessionId(merged.activeSessionId);
@@ -384,6 +403,7 @@ function App() {
             },
           };
           cloudSignature.current = workspaceSignature(next);
+          saveCloudSignature(cloudSignature.current);
           setSessions(next.sessions);
           setActiveSessionId(next.activeSessionId);
           setCategories(next.categories);
@@ -411,6 +431,9 @@ function App() {
         cloudReady.current = true;
         setCloudStatus("offline");
         setCloudError(friendlyCloudError(error));
+        pendingWorkspace.current = {
+          sessions, activeSessionId, categories, weeklyPlan, planCompletions, preferences,
+        };
       }
     };
     void sync();
@@ -428,15 +451,35 @@ function App() {
     const signature = workspaceSignature(workspace);
     if (user && cloudReady.current && signature !== cloudSignature.current) {
       cloudSignature.current = signature;
+      pendingWorkspace.current = workspace;
       const uid = user.uid;
       cloudWriteQueue.current = cloudWriteQueue.current
         .catch(() => undefined)
-        .then(() => saveTimer(uid, workspace))
+        .then(() => saveTimer(uid, workspace).then(() => {
+          saveCloudSignature(signature);
+          if (pendingWorkspace.current && workspaceSignature(pendingWorkspace.current) === signature) {
+            pendingWorkspace.current = null;
+          }
+        }))
         .catch((error) => {
           setCloudError(friendlyCloudError(error));
         });
     }
   };
+
+  useEffect(() => {
+    if (!user) return;
+    const retry = () => {
+      const workspace = pendingWorkspace.current;
+      if (workspace && cloudReady.current) cloudWrite(workspace);
+    };
+    window.addEventListener("online", retry);
+    const interval = window.setInterval(retry, 15000);
+    return () => {
+      window.removeEventListener("online", retry);
+      window.clearInterval(interval);
+    };
+  }, [user]);
 
   useEffect(() => migrateStorage(), []);
   useEffect(() => {
