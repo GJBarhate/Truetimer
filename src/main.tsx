@@ -229,6 +229,7 @@ function App() {
   const focusTrigger = useRef<HTMLButtonElement | null>(null);
   const cloudReady = useRef(false);
   const cloudSignature = useRef("");
+  const cloudWriteQueue = useRef(Promise.resolve());
 
   const workspaceSignature = (workspace: {
     sessions: Session[];
@@ -291,6 +292,7 @@ function App() {
   useEffect(() => {
     cloudReady.current = false;
     cloudSignature.current = "";
+    cloudWriteQueue.current = Promise.resolve();
     if (!user) {
       setCloudStatus("loading");
       return;
@@ -426,8 +428,13 @@ function App() {
     const signature = workspaceSignature(workspace);
     if (user && cloudReady.current && signature !== cloudSignature.current) {
       cloudSignature.current = signature;
-      void saveTimer(user.uid, workspace)
-      .catch((error) => setCloudError(error instanceof Error ? error.message : "Unable to save timer data."));
+      const uid = user.uid;
+      cloudWriteQueue.current = cloudWriteQueue.current
+        .catch(() => undefined)
+        .then(() => saveTimer(uid, workspace))
+        .catch((error) => {
+          setCloudError(friendlyCloudError(error));
+        });
     }
   };
 
