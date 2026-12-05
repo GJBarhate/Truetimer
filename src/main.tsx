@@ -59,7 +59,6 @@ import { buildTodayDashboard } from "./domain/today";
 import {
   loadCategories,
   loadCloudOwner,
-  loadCloudSignature,
   loadPreferences,
   loadPlanCompletions,
   loadSessions,
@@ -308,14 +307,20 @@ function App() {
       setCloudStatus("loading");
       return;
     }
-    // Never display another account's cached sessions while this user's cloud
-    // document is being resolved. Same-user local data can remain visible.
+    // Never display another account's cached workspace while this user's cloud
+    // document is being resolved.
     if (loadCloudOwner() !== user.uid) {
       setSessions([]);
       setActiveSessionId(null);
       setCategories([]);
       setWeeklyPlan([]);
       setPlanCompletions([]);
+      setPreferences({
+        theme: "system",
+        showFestivals: true,
+        marathiLabels: true,
+        reducedMotion: false,
+      });
     }
     setCloudStatus("loading");
     let cancelled = false;
@@ -363,24 +368,19 @@ function App() {
           });
           saveCloudSignature(cloudSignature.current);
         } else if (!cancelled) {
-          const localOwner = loadCloudOwner();
-          const canBackfill = localOwner === user.uid;
-          const localWorkspace = { sessions, activeSessionId, categories, weeklyPlan, planCompletions, preferences };
-          const localSignature = workspaceSignature(localWorkspace);
-          const lastSyncedSignature = loadCloudSignature();
-          const localHasUnsyncedChanges = canBackfill && lastSyncedSignature !== null && localSignature !== lastSyncedSignature;
-          const merged = localHasUnsyncedChanges
-            ? localWorkspace
-            : {
-                sessions: cloud.sessions,
-                activeSessionId: cloud.activeSessionId,
-                categories: canBackfill && cloud.missingFields?.categories ? categories : cloud.categories,
-                weeklyPlan: canBackfill && cloud.missingFields?.weeklyPlan ? weeklyPlan : cloud.weeklyPlan,
-                planCompletions: canBackfill && cloud.missingFields?.planCompletions ? planCompletions : cloud.planCompletions,
-                preferences: canBackfill && cloud.missingFields?.preferences ? preferences : cloud.preferences,
-              };
+          // Firestore is authoritative whenever the document exists. Local
+          // storage is only used for first-login migration when no cloud
+          // document exists; it must never overwrite newer cloud data.
+          const merged = {
+            sessions: cloud.sessions,
+            activeSessionId: cloud.activeSessionId,
+            categories: cloud.categories,
+            weeklyPlan: cloud.weeklyPlan,
+            planCompletions: cloud.planCompletions,
+            preferences: cloud.preferences,
+          };
           cloudSignature.current = workspaceSignature(merged);
-          if (localHasUnsyncedChanges || (canBackfill && cloud.missingFields && Object.values(cloud.missingFields).some(Boolean))) {
+          if (cloud.missingFields && Object.values(cloud.missingFields).some(Boolean)) {
             await saveTimer(user.uid, merged);
             saveCloudSignature(cloudSignature.current);
           }
