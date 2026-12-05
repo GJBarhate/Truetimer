@@ -17,6 +17,7 @@ export const STORAGE_KEYS = {
   planCompletions: "tt-plan-completions",
   theme: "truetime-theme",
   version: "tt-schema-version",
+  cloudOwner: "tt-cloud-owner",
 } as const;
 
 export const initialCategories: Category[] = [];
@@ -192,6 +193,22 @@ export const loadTheme = (): ThemeMode => {
 export const saveJson = (key: string, value: unknown) => {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* private browsing or quota limits */
+  }
+};
+
+export const loadCloudOwner = () => {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.cloudOwner);
+  } catch {
+    return null;
+  }
+};
+
+export const saveCloudOwner = (uid: string) => {
+  try {
+    localStorage.setItem(STORAGE_KEYS.cloudOwner, uid);
   } catch {
     /* private browsing or quota limits */
   }

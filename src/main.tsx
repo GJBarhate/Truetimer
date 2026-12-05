@@ -58,6 +58,7 @@ import {
 import { buildTodayDashboard } from "./domain/today";
 import {
   loadCategories,
+  loadCloudOwner,
   loadPreferences,
   loadPlanCompletions,
   loadSessions,
@@ -65,6 +66,7 @@ import {
   loadWeeklyPlan,
   migrateStorage,
   saveJson,
+  saveCloudOwner,
   STORAGE_KEYS,
 } from "./domain/storage";
 import {
@@ -75,6 +77,18 @@ import {
   stopSession,
 } from "./domain/timer";
 import { WEEKDAYS } from "./domain/types";
+import {
+  firebaseConfigured,
+  finishGoogleRedirect,
+  onUserChanged,
+  readTimer,
+  saveTimer,
+  signInWithGoogle,
+  signOutUser,
+  subscribeToTimer,
+  waitForAuthState,
+  type AuthUser,
+} from "./firebase";
 import type {
   Category,
   CalendarEvent,
@@ -178,6 +192,11 @@ type Toast = {
 };
 
 function App() {
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState("");
+  const [cloudError, setCloudError] = useState("");
+  const [cloudStatus, setCloudStatus] = useState<"loading" | "ready" | "offline">("loading");
   const [categories, setCategories] = useState<Category[]>(loadCategories);
   const [sessions, setSessions] = useState<Session[]>(loadSessions);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -206,10 +225,153 @@ function App() {
   const [now, setNow] = useState(Date.now());
   const [toasts, setToasts] = useState<Toast[]>([]);
   const focusTrigger = useRef<HTMLButtonElement | null>(null);
+  const cloudReady = useRef(false);
+  const cloudSignature = useRef("");
+
+  const timerSignature = (nextSessions: Session[], nextActiveId: string | null) =>
+    JSON.stringify({ sessions: nextSessions, activeSessionId: nextActiveId });
+
+  const friendlyCloudError = (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error || "");
+    return /offline|unavailable|network/i.test(message)
+      ? "Cloud sync is temporarily offline. Your local timer remains available and sync will retry automatically."
+      : message || "Cloud sync is temporarily unavailable.";
+  };
+
+  useEffect(() => {
+    if (!firebaseConfigured) {
+      setAuthLoading(false);
+      return;
+    }
+    let settled = false;
+    const timeout = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        setAuthLoading(false);
+        setAuthError("Authentication is taking longer than expected. Try signing in again.");
+      }
+    }, 5000);
+    const unsubscribe = onUserChanged((nextUser) => {
+      settled = true;
+      window.clearTimeout(timeout);
+      setUser(nextUser);
+      setAuthLoading(false);
+    });
+    void waitForAuthState().then((nextUser) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      setUser(nextUser);
+      setAuthLoading(false);
+    }).catch((error) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      setAuthLoading(false);
+      setAuthError(error instanceof Error ? error.message : "Authentication could not be initialized.");
+    });
+    void finishGoogleRedirect().catch((error) => {
+      const code = error && typeof error === "object" && "code" in error
+        ? String((error as { code?: unknown }).code)
+        : "";
+      setAuthError(code === "auth/configuration-not-found" || code === "auth/internal-error"
+        ? "Firebase Authentication is not configured for this project. In Firebase Console, enable Google sign-in, then download the current Web app config again."
+        : code === "auth/popup-blocked"
+          ? "Google sign-in was blocked by the browser. Allow popups for localhost and try again."
+          : code === "auth/popup-closed-by-user"
+            ? "The Google sign-in window was closed before sign-in finished."
+            : error instanceof Error ? error.message : "Google sign-in could not be completed.");
+      setAuthLoading(false);
+    });
+    // Keep the sign-in screen actionable even if browser storage delays an
+    // auth callback. A restored user is applied by the listener above.
+    setAuthLoading(false);
+    return () => {
+      settled = true;
+      window.clearTimeout(timeout);
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    cloudReady.current = false;
+    cloudSignature.current = "";
+    if (!user) {
+      setCloudStatus("loading");
+      return;
+    }
+    // Never display another account's cached sessions while this user's cloud
+    // document is being resolved. Same-user local data can remain visible.
+    if (loadCloudOwner() !== user.uid) {
+      setSessions([]);
+      setActiveSessionId(null);
+    }
+    setCloudStatus("loading");
+    let cancelled = false;
+    let unsubscribe: () => void = () => undefined;
+    const sync = async () => {
+      try {
+        const cloud = await readTimer(user.uid);
+        if (!cloud) {
+          const localOwner = loadCloudOwner();
+          const canMigrateLocal = !localOwner || localOwner === user.uid;
+          const initialSessions = canMigrateLocal ? sessions : [];
+          const initialActiveId = canMigrateLocal ? activeSessionId : null;
+          cloudSignature.current = timerSignature(initialSessions, initialActiveId);
+          if (!canMigrateLocal) {
+            setSessions([]);
+            setActiveSessionId(null);
+          }
+          await saveTimer(user.uid, { sessions: initialSessions, activeSessionId: initialActiveId });
+        } else if (!cancelled) {
+          cloudSignature.current = timerSignature(cloud.sessions, cloud.activeSessionId);
+          setSessions(cloud.sessions);
+          setActiveSessionId(cloud.activeSessionId);
+        }
+        saveCloudOwner(user.uid);
+        cloudReady.current = true;
+        unsubscribe = subscribeToTimer(user.uid, (cloudData) => {
+          if (cancelled) return;
+          const next = cloudData || { sessions: [], activeSessionId: null };
+          cloudSignature.current = timerSignature(next.sessions, next.activeSessionId);
+          setSessions(next.sessions);
+          setActiveSessionId(next.activeSessionId);
+          setCloudStatus("ready");
+          setCloudError("");
+        }, (error) => {
+          setCloudStatus("offline");
+          setCloudError(friendlyCloudError(error));
+        });
+        if (!cancelled) setCloudStatus("ready");
+      } catch (error) {
+        if (cancelled) return;
+        const localOwner = loadCloudOwner();
+        if (localOwner !== user.uid) {
+          setSessions([]);
+          setActiveSessionId(null);
+        }
+        cloudReady.current = true;
+        setCloudStatus("offline");
+        setCloudError(friendlyCloudError(error));
+      }
+    };
+    void sync();
+    return () => { cancelled = true; unsubscribe(); };
+  }, [user]);
+
+  const cloudWrite = (nextSessions: Session[], nextActiveId: string | null) => {
+    const signature = timerSignature(nextSessions, nextActiveId);
+    if (user && cloudReady.current && signature !== cloudSignature.current) {
+      cloudSignature.current = signature;
+      void saveTimer(user.uid, { sessions: nextSessions, activeSessionId: nextActiveId })
+      .catch((error) => setCloudError(error instanceof Error ? error.message : "Unable to save timer data."));
+    }
+  };
 
   useEffect(() => migrateStorage(), []);
   useEffect(() => {
     saveJson(STORAGE_KEYS.sessions, sessions);
+    cloudWrite(sessions, activeSessionId);
   }, [sessions]);
   useEffect(() => {
     saveJson(STORAGE_KEYS.categories, categories);
@@ -614,6 +776,27 @@ function App() {
     notify("CSV exported.");
   };
 
+  useEffect(() => {
+    if (user && cloudReady.current) cloudWrite(sessions, activeSessionId);
+  }, [activeSessionId, user]);
+
+  if (authLoading) return <AuthScreen loading />;
+  if (!firebaseConfigured) return <AuthScreen error="Firebase is not configured. Copy .env.example to .env.local and add the Firebase Console values." />;
+  if (!user) return <AuthScreen error={authError} onSignIn={() => {
+    setAuthError("");
+    void signInWithGoogle().catch((error) => {
+      const code = error && typeof error === "object" && "code" in error
+        ? String((error as { code?: unknown }).code)
+        : "";
+      setAuthError(code === "auth/configuration-not-found" || code === "auth/internal-error"
+        ? "Firebase Authentication is not configured for this project. Enable Google sign-in, then refresh the Web app config in Firebase Console."
+        : code === "auth/popup-blocked"
+          ? "Google sign-in was blocked by the browser. Allow popups for localhost and try again."
+          : code === "auth/popup-closed-by-user"
+            ? "The Google sign-in window was closed before sign-in finished."
+            : error instanceof Error ? error.message : "Google sign-in failed.");
+    });
+  }} />;
   const nav = [
     ["today", "Today", LayoutDashboard],
     ["calendar", "Calendar", CalendarDays],
@@ -727,10 +910,12 @@ function App() {
               )}
             </button>
             <span className="avatar" aria-label="Account avatar">
-              A
+              {user.photoURL ? <img src={user.photoURL} alt="" /> : (user.displayName?.[0] || "A")}
             </span>
+            <button className="secondary-button" onClick={() => void signOutUser()}>Sign out</button>
           </div>
         </header>
+        {cloudError && <div className="toast" role="status">Cloud sync issue: {cloudError}</div>}
         {page === "today" && (
           <TodayPage
             categories={categories}
@@ -3636,6 +3821,28 @@ function ToastStack({
           </div>
         </div>
       ))}
+    </div>
+  );
+}
+
+function AuthScreen({ loading, error, onSignIn }: { loading?: boolean; error?: string; onSignIn?: () => void }) {
+  return (
+    <div className="auth-screen">
+      <div className="auth-card card">
+        <div className="auth-brand">
+          <span className="brand-mark"><Zap size={17} /></span>
+          <span>TrueTime</span>
+        </div>
+        <span className="eyebrow">YOUR FOCUS, EVERYWHERE</span>
+        <h1>{loading ? "Checking your workspace" : "Keep your focus in sync"}</h1>
+        <p className="auth-copy">{loading ? "Restoring your secure workspace…" : "Sign in with Google to carry your timer across devices."}</p>
+        {error && <div className="auth-error" role="alert"><b>Sign-in needs attention</b><span>{error}</span></div>}
+        {!loading && onSignIn && <button className="primary-button full-button auth-button" onClick={onSignIn}>
+          <span className="google-glyph">G</span>
+          Continue with Google
+        </button>}
+        {!loading && <span className="auth-footnote">Your timer data stays private to your Google account.</span>}
+      </div>
     </div>
   );
 }
