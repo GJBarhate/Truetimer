@@ -776,7 +776,9 @@ function App() {
     try { await signInWithGoogle(); }
     catch (error) {
       const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
-      setAuthError(code === "auth/popup-blocked"
+      setAuthError(code === "auth/unauthorized-domain"
+        ? "This Vercel domain is not authorized in Firebase. Add truetimer-32ut.vercel.app under Authentication → Settings → Authorized domains."
+        : code === "auth/popup-blocked"
         ? "Allow popups for this site and try Google sign-in again."
         : code === "auth/popup-closed-by-user"
           ? "Google sign-in was cancelled."
@@ -793,6 +795,8 @@ function App() {
         : "";
       setAuthError(code === "auth/configuration-not-found" || code === "auth/internal-error"
         ? "Firebase Authentication is not configured for this project. Check the Vercel environment variables and Firebase Console."
+        : code === "auth/operation-not-allowed"
+          ? "Email/Password sign-in is disabled. Enable it in Firebase Console → Authentication → Sign-in method."
         : code === "auth/invalid-credential" || code === "auth/wrong-password" || code === "auth/user-not-found"
           ? "Email or password is incorrect."
           : code === "auth/email-already-in-use"
